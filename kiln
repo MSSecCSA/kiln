@@ -1,0 +1,1259 @@
+#!/bin/bash
+# kiln - build, test, bundle, sign and package Mac software without Xcode.
+# One file. Runs on the bash 3.2 that ships with macOS. No telemetry, no accounts.
+# Needs Apple's Command Line Tools (run: kiln setup).
+set -euo pipefail
+
+KILN_VERSION="0.1.0"
+CLT_DIR="/Library/Developer/CommandLineTools"
+CONF_FILE="kiln.conf"
+STATE_DIR="${KILN_HOME:-$HOME/.config/kiln}"
+USE_XCODE=no
+AGENT_DIR=""
+SELF=""
+DEV=""
+SWIFT=""
+
+# ---------------------------------------------------------------- output
+if [ -t 2 ]; then B=$'\033[1m'; R=$'\033[31m'; Y=$'\033[33m'; G=$'\033[32m'; N=$'\033[0m'
+else B=""; R=""; Y=""; G=""; N=""; fi
+say()  { printf '%s==>%s %s\n' "$B" "$N" "$*" >&2; }
+ok()   { printf '  %sok%s    %s\n' "$G" "$N" "$*"; }
+miss() { printf '  %s--%s    %s\n' "$Y" "$N" "$*"; }
+# In agent mode the parent process turns these facts into the report. See agent_main.
+fact() { if [ -n "${KILN_FACTS:-}" ]; then printf '%s=%s\n' "$1" "${2//$'\n'/ }" >> "$KILN_FACTS"; fi; }
+warn() { fact note "$*"; printf '%swarning:%s %s\n' "$Y" "$N" "$*" >&2; }
+# Exit codes are a contract with agents. They are listed in skill_body; keep both in step.
+die_as() { local code="$1"; shift; fact message "$*"; printf '%serror:%s %s\n' "$R" "$N" "$*" >&2; exit "$code"; }
+die()    { die_as 1 "$@"; }
+
+confirm() {
+  local answer=""
+  printf '%s [y/N] ' "$1" >&2
+  read -r answer || true
+  case "$answer" in y|Y|yes|YES) return 0 ;; *) return 1 ;; esac
+}
+
+TMP_ROOT=""
+cleanup() { if [ -n "$TMP_ROOT" ]; then rm -rf "$TMP_ROOT"; fi; }
+trap cleanup EXIT
+make_tmp() {
+  [ -n "$TMP_ROOT" ] || TMP_ROOT="$(mktemp -d "${TMPDIR:-/tmp}/kiln.XXXXXX")"
+}
+
+# ---------------------------------------------------------------- toolchain
+graft_path() { if [ -f "$STATE_DIR/xcode" ]; then cat "$STATE_DIR/xcode"; fi; }
+
+graft_dev() {
+  local app; app="$(graft_path)"
+  [ -n "$app" ] || return 1
+  [ -d "$app/Contents/Developer" ] || return 1
+  printf '%s\n' "$app/Contents/Developer"
+}
+
+# Look at directories first: running /usr/bin/swift on a bare Mac pops up a dialog.
+find_dev() {
+  if [ "$USE_XCODE" = yes ]; then
+    DEV="$(graft_dev)" || die_as 3 "no borrowed Xcode is reachable. Plug in the drive, or run: kiln graft /path/to/Xcode.app"
+  elif [ -n "${DEVELOPER_DIR:-}" ]; then
+    DEV="$DEVELOPER_DIR"
+    if [ -d "$DEV/Contents/Developer" ]; then DEV="$DEV/Contents/Developer"; fi
+  else
+    DEV="$(xcode-select -p 2>/dev/null || true)"
+    if [ ! -d "$DEV" ] && [ -d "$CLT_DIR" ]; then DEV="$CLT_DIR"; fi
+  fi
+  [ -n "$DEV" ] && [ -d "$DEV" ] || return 1
+  if [ -x "$DEV/usr/bin/swift" ]; then SWIFT="$DEV/usr/bin/swift"
+  elif [ -x "$DEV/Toolchains/XcodeDefault.xctoolchain/usr/bin/swift" ]; then
+    SWIFT="$DEV/Toolchains/XcodeDefault.xctoolchain/usr/bin/swift"
+  else return 1; fi
+  export DEVELOPER_DIR="$DEV"
+}
+
+need_dev() { find_dev || die_as 3 "Apple's Command Line Tools are not installed. Run: kiln setup"; }
+is_clt()   { [ -d "$DEV/SDKs" ] && [ ! -d "$DEV/Platforms" ]; }
+
+# Installed SDKs, newest first, one line per real folder (the folder holds symlinks too).
+list_sdks() {
+  local sdk real base
+  for sdk in "$DEV"/SDKs/MacOSX*.sdk; do
+    [ -d "$sdk" ] || continue
+    real="$(cd "$sdk" && pwd -P)"
+    base="$(basename "$real")"; base="${base#MacOSX}"; base="${base%.sdk}"
+    printf '%s|%s\n' "${base:-0}" "$real"
+  done | sort -t. -k1,1nr -k2,2nr | awk -F'|' '!seen[$2]++ { print $2 }'
+}
+
+sdk_handles_state() {
+  make_tmp
+  cat > "$TMP_ROOT/probe.swift" <<'SWIFT'
+import SwiftUI
+struct Probe: View {
+  @State private var n = 0
+  var body: some View { Text("\(n)") }
+}
+SWIFT
+  "$SWIFT"c -typecheck -sdk "$1" -target "$(uname -m)-apple-macos14.0" \
+    "$TMP_ROOT/probe.swift" >/dev/null 2>&1
+}
+
+# From the macOS 27 SDK on, SwiftUI's @State is a macro whose compiler plugin ships
+# only inside Xcode. An older SDK next to it still compiles @State, so find one.
+choose_sdk() {
+  if [ -n "${SDKROOT:-}" ]; then return 0; fi
+  SDKROOT="$(xcrun --sdk macosx --show-sdk-path 2>/dev/null)" || die_as 3 "no macOS SDK found. Run: kiln doctor"
+  export SDKROOT
+  is_clt || return 0
+  [ -d Sources ] || return 0
+  grep -rqE --include='*.swift' '@State([^A-Za-z0-9_]|$)' Sources || return 0
+
+  local key cache sdk
+  cache="$STATE_DIR/state-sdk"
+  key="$( { printf '%s\n' "$DEV"; list_sdks; "$SWIFT" --version 2>/dev/null; } | cksum | awk '{print $1}')"
+  if [ -f "$cache" ]; then
+    sdk="$(sed -n "s/^$key //p" "$cache")"
+    if [ -n "$sdk" ] && [ -d "$sdk" ]; then SDKROOT="$sdk"; return 0; fi
+  fi
+  say "This code uses @State. Finding an SDK that can compile it (slow only the first time)"
+  while IFS= read -r sdk; do
+    [ -n "$sdk" ] || continue
+    if sdk_handles_state "$sdk"; then
+      mkdir -p "$STATE_DIR"
+      printf '%s %s\n' "$key" "$sdk" > "$cache"
+      SDKROOT="$sdk"
+      say "Using $(basename "$sdk")"
+      return 0
+    fi
+  done <<EOF
+$(list_sdks)
+EOF
+  warn "no installed SDK can compile @State without Xcode's SwiftUIMacros plugin."
+  warn "Move that state into an @Observable class, or build with: kiln --xcode build"
+}
+
+# Run a compiler command, keep its output, and explain the failures Xcode's absence causes.
+run_explained() {
+  make_tmp
+  local log="$TMP_ROOT/build.log" status=0
+  "$@" 2>&1 | tee "$log" >&2 || status=$?
+  [ "$status" -ne 0 ] || return 0
+  if grep -qE "plugin for module '[A-Za-z]+' not found" "$log"; then
+    warn "a macro needs a compiler plugin that ships only with Xcode:"
+    grep -oE "plugin for module '[A-Za-z]+'" "$log" | sort -u | sed 's/^/    /' >&2
+    warn "Typical causes: #Preview, @Entry, @Model, @State on a new SDK. Remove it, or use: kiln --xcode ..."
+  fi
+  if grep -q "no such module 'XCTest'" "$log"; then
+    warn "XCTest ships only with Xcode. Swift Testing (import Testing) works without it."
+  fi
+  if grep -qE "no such module '(UIKit|WatchKit|ARKit)'" "$log"; then
+    warn "That is an iOS framework. The iOS SDK ships only with Xcode."
+  fi
+  return "$status"
+}
+
+# ---------------------------------------------------------------- project config
+# kiln.conf is KEY=VALUE text. It is parsed, never executed.
+NAME="" KIND="" BUNDLE_ID="" VERSION="" BUILD="" MIN_MACOS="" ICON="" RESOURCES=""
+INFO_PLIST="" ENTITLEMENTS="" SIGN_ID="" MENU_BAR_ONLY=""
+
+load_conf() {
+  [ -f "$CONF_FILE" ] || die_as 6 "no $CONF_FILE here. Run 'kiln init' in a Swift package, or 'kiln new NAME'"
+  [ -f Package.swift ] || die_as 6 "no Package.swift here"
+  KIND=app VERSION=1.0.0 BUILD=1 MIN_MACOS=14.0 RESOURCES=Resources SIGN_ID=- MENU_BAR_ONLY=no
+  local line key value
+  while IFS= read -r line || [ -n "$line" ]; do
+    line="${line%$'\r'}"
+    case "$line" in ''|'#'*) continue ;; *=*) ;; *) die_as 6 "$CONF_FILE: cannot read line: $line" ;; esac
+    key="${line%%=*}"; value="${line#*=}"
+    case "$key" in
+      NAME) NAME="$value" ;;             KIND) KIND="$value" ;;
+      BUNDLE_ID) BUNDLE_ID="$value" ;;   VERSION) VERSION="$value" ;;
+      BUILD) BUILD="$value" ;;           MIN_MACOS) MIN_MACOS="$value" ;;
+      ICON) ICON="$value" ;;             RESOURCES) RESOURCES="$value" ;;
+      INFO_PLIST) INFO_PLIST="$value" ;; ENTITLEMENTS) ENTITLEMENTS="$value" ;;
+      SIGN_ID) SIGN_ID="$value" ;;       MENU_BAR_ONLY) MENU_BAR_ONLY="$value" ;;
+      *) warn "$CONF_FILE: ignoring unknown key $key" ;;
+    esac
+  done < "$CONF_FILE"
+  valid_name "$NAME" || die_as 6 "$CONF_FILE: NAME must be letters, digits, - or _ and start with a letter"
+  case "$KIND" in app|cli|lib) ;; *) die_as 6 "$CONF_FILE: KIND must be app, cli or lib" ;; esac
+  case "$VERSION" in ''|*[!0-9A-Za-z.+-]*) die_as 6 "$CONF_FILE: VERSION has unexpected characters" ;; esac
+  if [ "$KIND" != lib ] && [ -z "$BUNDLE_ID" ]; then die_as 6 "$CONF_FILE: BUNDLE_ID is required"; fi
+}
+
+valid_name() { case "$1" in ''|[!A-Za-z]*|*[!A-Za-z0-9_-]*) return 1 ;; esac; }
+
+write_conf() { # name kind
+  local id; id="$(printf '%s' "$1" | tr '[:upper:]_' '[:lower:]-')"
+  cat > "$CONF_FILE" <<EOF
+# Read by kiln. KEY=VALUE, no quotes, never executed.
+NAME=$1
+KIND=$2
+BUNDLE_ID=local.kiln.$id
+VERSION=1.0.0
+BUILD=1
+MIN_MACOS=14.0
+
+# A square PNG, 1024x1024 is best. Becomes the .icns.
+#ICON=icon.png
+# Copied into the app as is. Read with Bundle.main.
+RESOURCES=Resources
+# A base Info.plist for extra keys, such as privacy descriptions.
+#INFO_PLIST=Info.plist
+#ENTITLEMENTS=app.entitlements
+# "-" is a local (ad hoc) signature. See: kiln identities
+SIGN_ID=-
+MENU_BAR_ONLY=no
+EOF
+}
+
+# ---------------------------------------------------------------- new / init
+cmd_new() {
+  local name="" kind=app
+  while [ $# -gt 0 ]; do case "$1" in
+    --app) kind=app ;; --cli) kind=cli ;; --lib) kind=lib ;;
+    -*) die_as 2 "unknown option $1" ;; *) [ -z "$name" ] || die_as 2 "one name only"; name="$1" ;;
+  esac; shift; done
+  [ -n "$name" ] || die_as 2 "usage: kiln new NAME [--app|--cli|--lib]"
+  case "$name" in [!A-Za-z]*|*[!A-Za-z0-9_]*) die_as 2 "NAME becomes a Swift module: letters, digits and _ only" ;; esac
+  [ ! -e "$name" ] || die_as 6 "$name already exists"
+
+  local core="${name}Core" exe_product="" exe_target=""
+  if [ "$kind" = lib ]; then core="$name"; fi
+  mkdir -p "$name/Sources/$core" "$name/Tests/${core}Tests"
+  cd "$name"
+  if [ "$kind" != lib ]; then
+    mkdir -p "Sources/$name"
+    exe_product="    .executable(name: \"$name\", targets: [\"$name\"]),"
+    exe_target="    .executableTarget(name: \"$name\", dependencies: [\"$core\"]),"
+  fi
+  {
+    cat <<EOF
+// swift-tools-version: 6.0
+import PackageDescription
+
+let package = Package(
+  name: "$name",
+  platforms: [.macOS(.v14)],
+  products: [
+EOF
+    [ -z "$exe_product" ] || printf '%s\n' "$exe_product"
+    cat <<EOF
+    .library(name: "$core", targets: ["$core"]),
+  ],
+  targets: [
+EOF
+    [ -z "$exe_target" ] || printf '%s\n' "$exe_target"
+    cat <<EOF
+    .target(name: "$core"),
+    .testTarget(name: "${core}Tests", dependencies: ["$core"]),
+  ]
+)
+EOF
+  } > Package.swift
+
+  if [ "$kind" = app ]; then
+    mkdir -p Resources
+    cat > "Sources/$core/Counter.swift" <<'EOF'
+import Observation
+
+@MainActor
+@Observable
+public final class Counter {
+  public private(set) var value = 0
+
+  public init() {}
+
+  public func increment() {
+    value += 1
+  }
+}
+EOF
+    # No @State here on purpose: @Observable compiles with the Command Line Tools alone.
+    cat > "Sources/$name/App.swift" <<EOF
+import $core
+import SwiftUI
+
+@main
+struct MainApp: App {
+  private let counter = Counter()
+
+  var body: some Scene {
+    WindowGroup("$name") {
+      ContentView(counter: counter)
+    }
+  }
+}
+
+struct ContentView: View {
+  let counter: Counter
+
+  var body: some View {
+    VStack(spacing: 16) {
+      Text("Count: \\(counter.value)")
+        .font(.title)
+      Button("Add one") { counter.increment() }
+        .keyboardShortcut(.defaultAction)
+    }
+    .padding(40)
+    .frame(minWidth: 280, minHeight: 160)
+  }
+}
+EOF
+    cat > "Tests/${core}Tests/CounterTests.swift" <<EOF
+import Testing
+
+@testable import $core
+
+@MainActor
+@Test func incrementAddsOne() {
+  let counter = Counter()
+  counter.increment()
+  #expect(counter.value == 1)
+}
+EOF
+  else
+    cat > "Sources/$core/Greeting.swift" <<'EOF'
+public func greeting(for name: String) -> String {
+  "Hello, \(name)!"
+}
+EOF
+    cat > "Tests/${core}Tests/GreetingTests.swift" <<EOF
+import Testing
+
+@testable import $core
+
+@Test func greetsByName() {
+  #expect(greeting(for: "Mac") == "Hello, Mac!")
+}
+EOF
+    if [ "$kind" = cli ]; then
+      cat > "Sources/$name/main.swift" <<EOF
+import $core
+
+print(greeting(for: CommandLine.arguments.dropFirst().first ?? "world"))
+EOF
+    fi
+  fi
+  printf '.build/\ndist/\n.DS_Store\n' > .gitignore
+  write_conf "$name" "$kind"
+  write_agents_md
+  fact created "$name"
+  say "Created $name. Next: cd $name && kiln $( [ "$kind" = lib ] && echo test || echo run )"
+}
+
+cmd_init() {
+  [ -f Package.swift ] || die_as 6 "no Package.swift here. kiln builds Swift packages, not .xcodeproj files"
+  [ ! -f "$CONF_FILE" ] || die_as 6 "$CONF_FILE already exists"
+  local kind=app name=""
+  while [ $# -gt 0 ]; do case "$1" in
+    --app) kind=app ;; --cli) kind=cli ;; --lib) kind=lib ;;
+    -*) die_as 2 "unknown option $1" ;; *) name="$1" ;;
+  esac; shift; done
+  if [ -z "$name" ]; then
+    name="$(tr '\n\t' '  ' < Package.swift | grep -oE '\.executableTarget\( *name: *"[^"]+"' \
+      | sed -n '1s/.*"\(.*\)"$/\1/p' || true)"
+  fi
+  if [ -z "$name" ]; then
+    name="$(sed -nE 's/^[[:space:]]*name:[[:space:]]*"([^"]+)".*/\1/p' Package.swift | head -1)"
+  fi
+  valid_name "$name" || die_as 6 "could not work out the product name. Use: kiln init NAME"
+  write_conf "$name" "$kind"
+  if [ ! -e AGENTS.md ] && [ ! -e CLAUDE.md ]; then write_agents_md; fi
+  say "Wrote $CONF_FILE for $name ($kind). Check NAME matches your executable product."
+}
+
+# ---------------------------------------------------------------- build
+CONFIG=debug
+UNIVERSAL=no
+BIN_DIR=""
+BUILT=""
+
+parse_build_flags() {
+  while [ $# -gt 0 ]; do case "$1" in
+    --release|-r) CONFIG=release ;; --debug) CONFIG=debug ;; --universal|-u) UNIVERSAL=yes ;;
+    *) die_as 2 "unknown option $1" ;;
+  esac; shift; done
+}
+
+# Asking SwiftPM where its output goes costs about as much as an empty build, so remember it.
+# The key changes when the project moves or the toolchain is updated.
+find_bin_dir() { # sets BIN_DIR
+  local cache=".build/kiln/bin-dir-$CONFIG" key
+  key="$PWD|$SWIFT|$(stat -L -f '%m.%z' "$SWIFT" 2>/dev/null || true)"
+  if [ -f "$cache" ] && [ "$(sed -n 1p "$cache")" = "$key" ]; then
+    BIN_DIR="$(sed -n 2p "$cache")"
+    if [ -d "$BIN_DIR" ]; then return 0; fi
+  fi
+  BIN_DIR="$("$SWIFT" build -c "$CONFIG" --show-bin-path)" || die_as 4 "SwiftPM did not report its output folder"
+  mkdir -p .build/kiln
+  printf '%s\n%s\n' "$key" "$BIN_DIR" > "$cache"
+}
+
+do_build() { # sets BIN_DIR, and BUILT for executables
+  need_dev; choose_sdk
+  say "Building $NAME ($CONFIG$( [ "$UNIVERSAL" = no ] || printf ', universal'))"
+  if [ "$UNIVERSAL" = no ]; then
+    run_explained "$SWIFT" build -c "$CONFIG" || die_as 4 "build failed"
+    find_bin_dir
+    BUILT="$BIN_DIR/$NAME"
+  else
+    # SwiftPM needs Xcode to build two architectures at once. Building each and joining does not.
+    # Own scratch folder per architecture: newer SwiftPM (the Swift Build backend) writes every
+    # --arch build to the same .build/out/Products folder, so one slice would overwrite the other.
+    [ "$KIND" != lib ] || die_as 2 "--universal is for apps and command-line tools"
+    local arch dir
+    local slices=()
+    for arch in arm64 x86_64; do
+      run_explained "$SWIFT" build -c "$CONFIG" --arch "$arch" --scratch-path ".build/kiln-$arch" \
+        || die_as 4 "$arch build failed"
+      dir="$("$SWIFT" build -c "$CONFIG" --arch "$arch" --scratch-path ".build/kiln-$arch" --show-bin-path)"
+      [ -f "$dir/$NAME" ] || die_as 6 "no executable named $NAME in $dir. Check NAME in $CONF_FILE"
+      slices+=("$dir/$NAME")
+      if [ "$arch" = "$(uname -m)" ] || [ -z "$BIN_DIR" ]; then BIN_DIR="$dir"; fi
+    done
+    mkdir -p .build/kiln
+    BUILT=".build/kiln/$NAME"
+    xcrun lipo -create "${slices[@]}" -output "$BUILT" || die_as 4 "lipo failed"
+  fi
+  if [ "$KIND" != lib ] && [ ! -f "$BUILT" ]; then
+    die_as 6 "no executable named $NAME in $BIN_DIR. Check NAME in $CONF_FILE"
+  fi
+}
+
+cmd_build() {
+  load_conf; parse_build_flags "$@"; do_build
+  if [ "$KIND" = lib ]; then say "Built in $BIN_DIR"; fact artifact "$BIN_DIR"
+  else say "Built $BUILT"; fact artifact "$BUILT"; fi
+}
+
+# ---------------------------------------------------------------- icon / assets
+make_icns() { # png out.icns
+  [ -f "$1" ] || die_as 6 "icon not found: $1"
+  make_tmp
+  local set="$TMP_ROOT/AppIcon.iconset" size double
+  rm -rf "$set"; mkdir -p "$set"
+  for size in 16 32 128 256 512; do
+    double=$((size * 2))
+    sips -s format png -z "$size" "$size" "$1" --out "$set/icon_${size}x${size}.png" >/dev/null || die_as 6 "sips could not read $1"
+    sips -s format png -z "$double" "$double" "$1" --out "$set/icon_${size}x${size}@2x.png" >/dev/null || die_as 6 "sips could not read $1"
+  done
+  iconutil -c icns "$set" -o "$2" || die "iconutil failed"
+}
+
+cmd_icon() {
+  [ $# -ge 1 ] || die_as 2 "usage: kiln icon IMAGE.png [OUT.icns]"
+  local out="${2:-AppIcon.icns}"
+  make_icns "$1" "$out"; say "Wrote $out"; fact artifact "$out"
+}
+
+compile_catalog() { # Assets.xcassets resources-dir
+  local dev
+  if is_clt; then dev="$(graft_dev)" || die_as 6 "$1 needs actool, which ships only with Xcode.
+       Either put the images in $RESOURCES/ as plain PNG or PDF files (and set ICON=), or
+       borrow an Xcode from another drive once: kiln graft /Volumes/DRIVE/Xcode.app"
+  else dev="$DEV"; fi
+  make_tmp
+  DEVELOPER_DIR="$dev" xcrun actool "$1" --compile "$2" --platform macosx \
+    --minimum-deployment-target "$MIN_MACOS" \
+    --output-partial-info-plist "$TMP_ROOT/assets.plist" >/dev/null || die "actool failed on $1"
+}
+
+# ---------------------------------------------------------------- bundle / sign
+APP=""
+
+sign_one() { # path [entitlements]
+  local args
+  args=(--force --sign "$SIGN_ID")
+  if [ "$SIGN_ID" = "-" ]; then args+=(--timestamp=none)
+  else
+    args+=(--options runtime)
+    # A trusted timestamp means one request to Apple, so it is opt-in.
+    if [ "${KILN_TIMESTAMP:-no}" = yes ]; then args+=(--timestamp); else args+=(--timestamp=none); fi
+  fi
+  if [ -n "${2:-}" ]; then args+=(--entitlements "$2"); fi
+  codesign "${args[@]}" "$1" 2>&1 | sed '/replacing existing signature/d' >&2 || die_as 8 "signing failed: $1"
+}
+
+set_plist() { plutil -replace "$2" "$3" "$4" "$1" || die "could not set $2 in Info.plist"; }
+
+do_bundle() { # sets APP
+  [ "$KIND" = app ] || die_as 2 "KIND=$KIND has no .app bundle"
+  local contents plist item found
+  APP="dist/$NAME.app"
+  contents="$APP/Contents"; plist="$contents/Info.plist"
+  rm -rf "$APP"
+  mkdir -p "$contents/MacOS" "$contents/Resources"
+  cp "$BUILT" "$contents/MacOS/$NAME"
+
+  if [ -n "$INFO_PLIST" ]; then
+    [ -f "$INFO_PLIST" ] || die_as 6 "INFO_PLIST not found: $INFO_PLIST"
+    cp "$INFO_PLIST" "$plist"
+  else
+    printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' '<plist version="1.0"><dict/></plist>' > "$plist"
+  fi
+  set_plist "$plist" CFBundleName -string "$NAME"
+  set_plist "$plist" CFBundleExecutable -string "$NAME"
+  set_plist "$plist" CFBundleIdentifier -string "$BUNDLE_ID"
+  set_plist "$plist" CFBundlePackageType -string APPL
+  set_plist "$plist" CFBundleInfoDictionaryVersion -string 6.0
+  set_plist "$plist" CFBundleShortVersionString -string "$VERSION"
+  set_plist "$plist" CFBundleVersion -string "$BUILD"
+  set_plist "$plist" LSMinimumSystemVersion -string "$MIN_MACOS"
+  set_plist "$plist" NSHighResolutionCapable -bool true
+  if [ "$MENU_BAR_ONLY" = yes ]; then set_plist "$plist" LSUIElement -bool true; fi
+
+  if [ -d "$RESOURCES" ]; then
+    for item in "$RESOURCES"/*; do
+      [ -e "$item" ] || continue
+      case "$item" in
+        *.xcassets) compile_catalog "$item" "$contents/Resources" ;;
+        *) cp -R "$item" "$contents/Resources/" ;;
+      esac
+    done
+  fi
+  if [ -n "$ICON" ]; then
+    case "$ICON" in
+      *.icns) cp "$ICON" "$contents/Resources/AppIcon.icns" || die_as 6 "icon not found: $ICON" ;;
+      *) make_icns "$ICON" "$contents/Resources/AppIcon.icns" ;;
+    esac
+    set_plist "$plist" CFBundleIconFile -string AppIcon
+  fi
+
+  for item in "$BIN_DIR"/*.bundle; do
+    [ -d "$item" ] || continue
+    cp -R "$item" "$contents/Resources/"
+    warn "$(basename "$item"): load it with Bundle.main. Bundle.module can miss it inside an .app"
+  done
+  found=no
+  for item in "$BIN_DIR"/*.framework "$BIN_DIR"/*.dylib; do
+    [ -e "$item" ] || continue
+    if [ "$UNIVERSAL" = yes ]; then
+      warn "$(basename "$item") is copied from the $(uname -m) build only. Check it holds both architectures"
+    fi
+    mkdir -p "$contents/Frameworks"; cp -R "$item" "$contents/Frameworks/"; found=yes
+  done
+  if [ "$found" = yes ]; then
+    xcrun install_name_tool -add_rpath "@executable_path/../Frameworks" "$contents/MacOS/$NAME" 2>/dev/null || true
+    for item in "$contents"/Frameworks/*; do sign_one "$item"; done
+  fi
+
+  plutil -lint "$plist" >/dev/null || die_as 6 "Info.plist is not valid"
+  if [ -n "$ENTITLEMENTS" ] && [ ! -f "$ENTITLEMENTS" ]; then die_as 6 "ENTITLEMENTS not found: $ENTITLEMENTS"; fi
+  sign_one "$APP" "$ENTITLEMENTS"
+  codesign --verify --deep --strict "$APP" || die_as 8 "signature check failed"
+}
+
+cmd_bundle() {
+  load_conf
+  [ "$KIND" = app ] || die_as 2 "KIND=$KIND has no .app bundle. Use: kiln build --release"
+  CONFIG=release; parse_build_flags "$@"; do_build; do_bundle
+  say "Bundled $APP"; fact artifact "$APP"
+}
+
+cmd_identities() {
+  security find-identity -v -p codesigning
+  printf 'Copy a name in quotes into SIGN_ID, or keep "-" for software that stays on this Mac.\n'
+}
+
+# ---------------------------------------------------------------- run / debug / test / watch
+cmd_run() {
+  load_conf
+  [ "$KIND" != lib ] || die_as 2 "a library has nothing to run. Use: kiln test"
+  if [ "${1:-}" = "--release" ]; then CONFIG=release; shift; fi
+  if [ "${1:-}" = "--" ]; then shift; fi
+  do_build
+  local bin="$BUILT"
+  if [ "$KIND" = app ]; then do_bundle; bin="$APP/Contents/MacOS/$NAME"; fi
+  say "Running $bin"
+  if [ -n "${KILN_FACTS:-}" ]; then run_and_report "$bin" ${1+"$@"}; return 0; fi
+  cleanup; TMP_ROOT=""
+  exec "$bin" ${1+"$@"}
+}
+
+# Agents need an answer, not a window that stays open. An app must survive a few seconds and is
+# then closed. A command-line tool runs to its end.
+run_and_report() { # binary [args]
+  local status=0 pid seconds="${KILN_RUN_SECONDS:-5}"
+  if [ "$KIND" = app ]; then
+    "$@" > "$KILN_OUT" 2>&1 &
+    pid=$!
+    sleep "$seconds"
+    if kill -0 "$pid" 2>/dev/null; then
+      kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true
+      fact ran "stayed open for ${seconds}s, then kiln closed it"
+      return 0
+    fi
+    wait "$pid" || status=$?
+    die_as 7 "the app quit by itself within ${seconds}s (exit status $status)"
+  fi
+  "$@" > "$KILN_OUT" 2>&1 || status=$?
+  [ "$status" -eq 0 ] || die_as 7 "the program ended with exit status $status"
+  fact ran "finished with exit status 0"
+}
+
+# The one command to run after any edit.
+cmd_check() {
+  [ $# -eq 0 ] || die_as 2 "usage: kiln check"
+  load_conf; do_build
+  if [ "$KIND" = app ]; then do_bundle; fact artifact "$APP"
+  elif [ "$KIND" = cli ]; then fact artifact "$BUILT"; fi
+  if [ -d Tests ]; then ( cmd_test ) || exit $?; else warn "no Tests folder, so nothing was tested"; fi
+  say "Check passed"
+}
+
+cmd_debug() {
+  no_agents "lldb waits for typed commands"
+  load_conf
+  [ "$KIND" != lib ] || die_as 2 "a library has nothing to debug"
+  if [ "${1:-}" = "--" ]; then shift; fi
+  do_build
+  local bin="$BUILT"
+  if [ "$KIND" = app ]; then do_bundle; bin="$APP/Contents/MacOS/$NAME"; fi
+  cleanup; TMP_ROOT=""
+  exec xcrun lldb -- "$bin" ${1+"$@"}
+}
+
+# The Command Line Tools include Swift Testing, but SwiftPM does not always look where it lives.
+cmd_test() {
+  load_conf; need_dev; choose_sdk
+  local args fw lib plug
+  # Own folder: these flags must not leak into the app, or force it to rebuild.
+  args=(test --scratch-path .build/kiln-test)
+  if is_clt; then
+    fw="$DEV/Library/Developer/Frameworks"
+    lib="$DEV/Library/Developer/usr/lib"
+    plug="$DEV/usr/lib/swift/host/plugins/testing"
+    [ -d "$fw/Testing.framework" ] || die_as 3 "these Command Line Tools have no Swift Testing. Update to version 16 or later"
+    args+=(--disable-xctest -Xswiftc -F -Xswiftc "$fw" -Xlinker -rpath -Xlinker "$fw")
+    if [ -d "$lib" ]; then args+=(-Xlinker -rpath -Xlinker "$lib"); fi
+    if [ -d "$plug" ]; then args+=(-Xswiftc -plugin-path -Xswiftc "$plug"); fi
+  fi
+  say "Testing $NAME"
+  run_explained "$SWIFT" "${args[@]}" ${1+"$@"} || die_as 5 "tests failed"
+}
+
+no_agents() { [ -z "${KILN_FACTS:-}" ] || die_as 9 "$1, so agents cannot use this command"; }
+
+newest_change() {
+  find . \( -name .build -o -name dist -o -name .git \) -prune -o -type f -newer "$1" -print 2>/dev/null | head -1
+}
+
+WATCH_PID=""
+stop_watched() {
+  if [ -n "$WATCH_PID" ]; then
+    kill "$WATCH_PID" 2>/dev/null || true
+    wait "$WATCH_PID" 2>/dev/null || true
+    WATCH_PID=""
+  fi
+}
+
+# The stand-in for live previews: save a file, get a fresh build on screen.
+cmd_watch() {
+  no_agents "watch never ends"
+  load_conf; need_dev; make_tmp
+  local stamp="$TMP_ROOT/stamp" action="run"
+  if [ "$KIND" = lib ] || [ "${1:-}" = "--test" ]; then action="test"; fi
+  trap 'stop_watched; cleanup' EXIT
+  trap 'exit 130' INT TERM
+  while :; do
+    touch "$stamp"
+    stop_watched
+    if [ "$action" = test ]; then ( cmd_test ) || true
+    else
+      # Subshell: a failed build must not end the watch.
+      if ( trap - EXIT; TMP_ROOT=""; trap cleanup EXIT; do_build; [ "$KIND" != app ] || do_bundle ); then
+        if [ "$KIND" = app ]; then "dist/$NAME.app/Contents/MacOS/$NAME" &
+        else find_bin_dir; "$BIN_DIR/$NAME" & fi
+        WATCH_PID=$!
+      fi
+    fi
+    say "Watching for changes (Ctrl-C to stop)"
+    while [ -z "$(newest_change "$stamp")" ]; do sleep 0.3; done
+  done
+}
+
+cmd_fmt() {
+  need_dev
+  local mode="format --in-place" paths p
+  if [ "${1:-}" = "--check" ]; then mode="lint --strict"; fi
+  paths=()
+  for p in Package.swift Sources Tests; do if [ -e "$p" ]; then paths+=("$p"); fi; done
+  [ "${#paths[@]}" -gt 0 ] || die_as 6 "nothing to format here"
+  xcrun --find swift-format >/dev/null 2>&1 || die_as 3 "this toolchain has no swift-format. It arrived with Swift 6"
+  # shellcheck disable=SC2086
+  xcrun swift-format $mode --recursive "${paths[@]}" || die "swift-format found problems"
+}
+
+# ---------------------------------------------------------------- package
+cmd_pack() {
+  local kind="${1:-zip}"; [ $# -eq 0 ] || shift
+  case "$kind" in zip|dmg|pkg) ;; *) die_as 2 "usage: kiln pack zip|dmg|pkg [--universal]" ;; esac
+  load_conf
+  [ "$KIND" != lib ] || die_as 2 "libraries ship as source"
+  CONFIG=release; parse_build_flags "$@"; do_build
+  local out="dist/$NAME-$VERSION.$kind" stage payload
+  make_tmp; stage="$TMP_ROOT/stage"; mkdir -p "$stage" dist
+  if [ "$KIND" = app ]; then
+    do_bundle; payload="$APP"
+  else
+    payload="$stage/$NAME"; cp "$BUILT" "$payload"; sign_one "$payload"
+  fi
+  rm -f "$out"
+  case "$kind" in
+    zip) ditto -c -k --keepParent "$payload" "$out" || die_as 8 "zip failed" ;;
+    dmg)
+      if [ "$KIND" = app ]; then ditto "$APP" "$stage/$NAME.app"; ln -s /Applications "$stage/Applications"; fi
+      hdiutil create -quiet -volname "$NAME" -srcfolder "$stage" -format UDZO -ov "$out" || die_as 8 "dmg failed" ;;
+    pkg)
+      if [ "$KIND" = app ]; then
+        # Default packages "relocate": the installer would overwrite the copy in dist/ instead
+        # of filling /Applications. Turn that off. Newer pkgbuild leaves the key out (it defaults to
+        # true), so create-or-replace it rather than Set it.
+        ditto "$APP" "$stage/$NAME.app"
+        pkgbuild --quiet --analyze --root "$stage" "$TMP_ROOT/parts.plist" || die_as 8 "pkg failed"
+        plutil -replace 0.BundleIsRelocatable -bool false "$TMP_ROOT/parts.plist" || die_as 8 "pkg failed"
+        pkgbuild --quiet --root "$stage" --component-plist "$TMP_ROOT/parts.plist" \
+          --identifier "$BUNDLE_ID" --version "$VERSION" --install-location /Applications "$out" || die_as 8 "pkg failed"
+      else
+        pkgbuild --quiet --root "$stage" --identifier "$BUNDLE_ID" --version "$VERSION" \
+          --install-location /usr/local/bin "$out" || die_as 8 "pkg failed"
+      fi ;;
+  esac
+  say "Packed $out"; fact artifact "$out"
+  if [ "$SIGN_ID" = "-" ]; then
+    warn "locally signed: fine on this Mac, but Gatekeeper will stop it on other people's Macs"
+  fi
+}
+
+# ---------------------------------------------------------------- borrowed Xcode
+cmd_graft() {
+  if [ $# -eq 0 ]; then
+    local now; now="$(graft_path)"
+    if [ -n "$now" ]; then printf '%s%s\n' "$now" "$( [ -d "$now/Contents/Developer" ] || printf ' (not reachable now)')"
+    else printf 'none\n'; fi
+    return 0
+  fi
+  if [ "$1" = "--remove" ]; then rm -f "$STATE_DIR/xcode"; say "Forgot the borrowed Xcode. The app itself is untouched"; return 0; fi
+  local app="${1%/}"
+  [ -d "$app/Contents/Developer" ] || die "$app does not look like Xcode.app"
+  app="$(cd "$app" && pwd -P)"
+  mkdir -p "$STATE_DIR"; printf '%s\n' "$app" > "$STATE_DIR/xcode"
+  say "Borrowing $app. Nothing was copied to this Mac's disk"
+  DEVELOPER_DIR="$app/Contents/Developer" xcrun --find actool >/dev/null 2>&1 \
+    || warn "its tools did not answer. You may need: sudo DEVELOPER_DIR='$app/Contents/Developer' xcodebuild -license"
+}
+
+cmd_x() {
+  [ $# -gt 0 ] || die_as 2 "usage: kiln x TOOL [ARGS]   e.g. kiln x actool --version"
+  local dev; dev="$(graft_dev)" || die_as 3 "no borrowed Xcode is reachable. Run: kiln graft /path/to/Xcode.app"
+  cleanup; TMP_ROOT=""
+  unset SDKROOT
+  export DEVELOPER_DIR="$dev"
+  exec xcrun "$@"
+}
+
+# ---------------------------------------------------------------- setup / doctor / space / clean
+cmd_setup() {
+  if find_dev; then say "Developer tools are already here: $DEV"; return 0; fi
+  no_agents "a person must click through Apple's installer or type a password"
+  if [ $# -eq 0 ]; then
+    say "Asking macOS to install Apple's Command Line Tools. This is one download from Apple"
+    say "For a Mac with no internet: kiln setup /path/to/Command_Line_Tools.dmg"
+    xcode-select --install || die "macOS would not start the installer"
+    say "Finish the installer window, then run: kiln doctor"
+    return 0
+  fi
+  local pkg="$1" mount=""
+  [ -f "$pkg" ] || die "not found: $pkg"
+  case "$pkg" in
+    *.dmg)
+      make_tmp; mount="$TMP_ROOT/mnt"; mkdir -p "$mount"
+      hdiutil attach -quiet -readonly -nobrowse -mountpoint "$mount" "$pkg" || die "could not open $pkg"
+      # shellcheck disable=SC2064
+      trap "hdiutil detach -quiet '$mount' || true; cleanup" EXIT
+      pkg="$(find "$mount" -maxdepth 1 -name '*.pkg' | head -1)"
+      [ -n "$pkg" ] || die "no installer inside the disk image" ;;
+    *.pkg) ;;
+    *) die "expected a .dmg or .pkg" ;;
+  esac
+  pkgutil --check-signature "$pkg" || die "the installer is not validly signed. Not installing it"
+  confirm "Install this package? It should say it was signed by Apple." || die "stopped"
+  sudo installer -pkg "$pkg" -target / || die "installer failed"
+  say "Installed. Run: kiln doctor"
+}
+
+have_tool() { # tool, purpose
+  if xcrun --find "$1" >/dev/null 2>&1; then ok "$1: $2"; else miss "$1: $2 (not in this toolchain)"; fi
+}
+
+cmd_doctor() {
+  printf '%sMac%s\n' "$B" "$N"
+  ok "macOS $(sw_vers -productVersion), $(uname -m), $(df -h / | awk 'NR==2 {print $4}') free"
+  printf '%sToolchain%s\n' "$B" "$N"
+  if ! find_dev; then miss "no developer tools. Run: kiln setup"; die_as 3 "Apple's Command Line Tools are not installed"; fi
+  ok "$DEV ($(du -sh "$DEV" 2>/dev/null | awk '{print $1}'))"
+  ok "$("$SWIFT" --version 2>/dev/null | head -1)"
+  local sdk
+  while IFS= read -r sdk; do
+    [ -n "$sdk" ] || continue
+    if sdk_handles_state "$sdk"; then ok "$(basename "$sdk"): compiles SwiftUI @State"
+    else miss "$(basename "$sdk"): cannot compile @State without Xcode (kiln picks one that can)"; fi
+  done <<EOF
+$(list_sdks)
+EOF
+  if is_clt; then
+    if [ -d "$DEV/Library/Developer/Frameworks/Testing.framework" ]; then ok "Swift Testing: kiln test"
+    else miss "Swift Testing: update the Command Line Tools"; fi
+  fi
+  have_tool lldb "kiln debug"
+  have_tool swift-format "kiln fmt"
+  have_tool sourcekit-lsp "code completion in VS Code, Zed, Neovim"
+  have_tool notarytool "optional, and it uploads to Apple"
+  printf '%sOnly in Xcode%s\n' "$B" "$N"
+  local dev
+  if dev="$(graft_dev)"; then ok "borrowed from $(graft_path)"
+    local t; for t in actool ibtool metal simctl xctrace; do
+      if DEVELOPER_DIR="$dev" xcrun --find "$t" >/dev/null 2>&1; then ok "kiln x $t"; else miss "$t"; fi
+    done
+  else miss "asset catalogs, storyboards, simulators, Instruments, iOS SDK (see: kiln help xcode)"; fi
+}
+
+cmd_space() {
+  local p
+  printf 'Developer files on this Mac. This only looks, it deletes nothing.\n'
+  for p in "$CLT_DIR" /Applications/Xcode*.app "$HOME/Library/Developer/Xcode/DerivedData" \
+    "$HOME/Library/Developer/Xcode/Archives" "$HOME/Library/Developer/Xcode/iOS DeviceSupport" \
+    "$HOME/Library/Developer/CoreSimulator" /Library/Developer/CoreSimulator \
+    "$HOME/Library/Caches/org.swift.swiftpm" "$PWD/.build"; do
+    if [ -e "$p" ]; then du -sh "$p" 2>/dev/null || true; fi
+  done
+}
+
+cmd_clean() {
+  [ -f "$CONF_FILE" ] || die_as 6 "no $CONF_FILE here, so nothing was deleted"
+  rm -rf .build dist; say "Removed .build and dist"
+}
+
+cmd_install() {
+  local dir="${1:-$HOME/.local/bin}"
+  mkdir -p "$dir"
+  # cat, not cp: a copy would keep the browser's quarantine mark.
+  cat "$SELF" > "$dir/kiln.new" && chmod 755 "$dir/kiln.new" && mv "$dir/kiln.new" "$dir/kiln"
+  say "Installed $dir/kiln"; fact artifact "$dir/kiln"
+  say "To teach it to your AI agents: kiln skill install"
+  case ":$PATH:" in *":$dir:"*) ;; *)
+    say "Add it to your PATH:  echo 'export PATH=\"$dir:\$PATH\"' >> ~/.zshrc && exec zsh" ;; esac
+}
+
+# ---------------------------------------------------------------- selftest
+cmd_selftest() {
+  need_dev; make_tmp
+  local self work fails=0
+  self="$SELF"
+  unset KILN_FACTS KILN_OUT # the projects below are ordinary runs, even when an agent started this
+  work="$TMP_ROOT/work"; mkdir -p "$work"; cd "$work"
+  step() { # label, command...
+    local label="$1"; shift
+    if "$@" > "$work/log" 2>&1; then ok "$label"
+    else fails=$((fails + 1)); printf '  %sFAIL%s  %s\n' "$R" "$N" "$label"; tail -15 "$work/log" | sed 's/^/        /'; fi
+  }
+  in_dir() { ( cd "$1" && shift && /bin/bash "$self" "$@" ); }
+  says_hello() { [ "$(in_dir Tool run -- Ben)" = "Hello, Ben!" ]; }
+  both_archs() {
+    local archs; archs=" $(xcrun lipo -archs Demo/dist/Demo.app/Contents/MacOS/Demo) "
+    case "$archs" in *" arm64 "*) ;; *) return 1 ;; esac
+    case "$archs" in *" x86_64 "*) ;; *) return 1 ;; esac
+  }
+  add_state() { cat > Demo/Sources/Demo/Toggle.swift <<'EOF'
+import SwiftUI
+struct StateCheck: View {
+  @State private var on = false
+  var body: some View { Toggle("On", isOn: $on) }
+}
+EOF
+  }
+  reports() { # project command, then lines the report must contain
+    local project="$1" command="$2" report want line hit; shift 2
+    report="$(/bin/bash "$self" --agent -C "$project" "$command" || true)"
+    printf '%s\n' "$report"
+    for want in "$@"; do
+      hit=no
+      # shellcheck disable=SC2254
+      while IFS= read -r line; do case "$line" in $want) hit=yes ;; esac; done <<EOF
+$report
+EOF
+      [ "$hit" = yes ] || { echo "missing: $want"; return 1; }
+    done
+  }
+  break_test() { sed -i '' 's/Hello, Mac!/Bye/' Tool/Tests/ToolCoreTests/GreetingTests.swift; }
+  break_code() { echo 'let bad: Int = "x"' > Tool/Sources/ToolCore/Bad.swift; }
+  printf 'Building real projects in a temporary folder. The first run takes a few minutes.\n'
+  step "new command-line tool"      in_dir . new Tool --cli
+  step "build and run it"           says_hello
+  step "Swift Testing"              in_dir Tool test
+  step "new SwiftUI app"            in_dir . new Demo
+  step "app tests"                  in_dir Demo test
+  step "signed .app"                in_dir Demo bundle
+  step "signature verifies"         codesign --verify --deep --strict Demo/dist/Demo.app
+  step "universal .dmg"             in_dir Demo pack dmg --universal
+  step "both architectures inside"  both_archs
+  step ".pkg"                       in_dir Demo pack pkg
+  add_state
+  step "SwiftUI @State compiles"    in_dir Demo build
+  step "agent report: pass"         reports Tool check result=ok exit=0 next=none
+  step "agent report: app launches" reports Demo run result=ok exit=0
+  break_test
+  step "agent report: failed test"  reports Tool check result=fail exit=5 "next=kiln --agent -C Tool check"
+  break_code
+  step "agent report: bad code"     reports Tool check result=fail exit=4 "issue=Sources/ToolCore/Bad.swift:1:16: *"
+  step "agent report: needs person" reports Tool watch result=fail exit=9
+  if [ "$fails" -eq 0 ]; then say "All good"; else die "$fails check(s) failed"; fi
+}
+
+# ---------------------------------------------------------------- agents
+# kiln --agent COMMAND runs the command in a child process, hides its log, and prints a short
+# report of key=value lines. Same keys, same order, every time, so a small model can follow it.
+write_agents_md() {
+  cat > AGENTS.md <<'EOF'
+# Build instructions for agents
+
+This project is built with `kiln`, not Xcode. Do not run xcodebuild or create an .xcodeproj.
+
+- After every edit run: `kiln --agent check`
+- Read `result=`. If it is `fail`, do what `do=` says, then run the `next=` command.
+- Full instructions: `kiln skill`
+EOF
+  [ -e CLAUDE.md ] || printf '@AGENTS.md\n' > CLAUDE.md
+}
+
+skill_body() {
+  cat <<'EOF'
+# kiln
+
+kiln builds, tests, signs and packages Mac software (Swift packages) without Xcode.
+
+## Rules
+
+1. Always write `kiln --agent COMMAND`. It never asks questions and always ends.
+2. Read the report on stdout. `result=ok` or `result=fail` is the answer. Do not guess from anything else.
+3. On `fail`: do what `do=` says, then run the `next=` command exactly as printed.
+4. Fix `issue=` lines from the top. The first one often causes the others.
+5. If the same issue is still there after 3 fixes, stop and report it.
+6. Never run xcodebuild, never create an .xcodeproj, never install Xcode.
+7. In another folder, add `-C DIR` right after `--agent`: `kiln --agent -C Demo check`
+
+## Pick the command
+
+| Goal | Command |
+|---|---|
+| New Mac app | `kiln --agent new NAME` |
+| New command-line tool / library | `kiln --agent new NAME --cli` / `kiln --agent new NAME --lib` |
+| Use kiln on an existing Package.swift | `kiln --agent init` |
+| Check work after any edit (build, sign, test) | `kiln --agent check` |
+| Only build / only test | `kiln --agent build` / `kiln --agent test` |
+| Does it launch? (an app opens for 5 seconds) | `kiln --agent run` |
+| Run a command-line tool with arguments | `kiln --agent run -- ARG1 ARG2` |
+| Format code | `kiln --agent fmt` |
+| Release .app | `kiln --agent bundle` |
+| Installer or disk image | `kiln --agent pack dmg` (or `pkg`, `zip`; add `--universal` for Intel too) |
+| Something is wrong with the tools | `kiln --agent doctor` |
+
+NAME is letters, digits and _ only, and starts with a letter.
+
+## The report
+
+```
+result=fail
+command=check
+exit=4
+message=build failed
+issue=Sources/Demo/App.swift:14:16: cannot convert value of type 'String' to specified type 'Int'
+log=/path/to/full.log
+do=Fix the issue lines, then run next.
+next=kiln --agent check
+```
+
+`result`, `command`, `exit`, `log`, `do` and `next` are always there. `message`, `ran`, `artifact`
+(the file that was made), `issue`, `note` and `output` appear when there is something to say.
+`next=none` means there is nothing left to run. Open `log` only if there is no `issue` line.
+
+| exit | Meaning |
+|---|---|
+| 0 | Worked |
+| 1 | Other failure |
+| 2 | Wrong command or arguments |
+| 3 | Apple's tools are missing or too old. A person must fix this |
+| 4 | Code does not compile |
+| 5 | A test failed |
+| 6 | Problem in kiln.conf, Package.swift, or a file they name |
+| 7 | The program crashed or returned an error |
+| 8 | Signing or packaging failed |
+| 9 | This command needs a person |
+| 124 | Took too long |
+
+A first build can take a minute or more. Give the shell command a 10 minute limit.
+
+## Code that compiles without Xcode
+
+- State: use an `@Observable` class, not `@State`.
+- Never use `#Preview`, `@Entry` or `@Model`. Their compiler plugins ship only with Xcode.
+- Tests: `import Testing`, `@Test`, `#expect`. Not XCTest.
+- Images: PNG or PDF files in `Resources/`, not `.xcassets`. App icon: `ICON=icon.png` in kiln.conf.
+- Settings such as version, bundle ID and icon are in `kiln.conf`. Plain KEY=VALUE, no quotes.
+EOF
+}
+
+skill_file() {
+  cat <<'EOF'
+---
+name: kiln
+description: Build, test, run, sign and package Mac apps and Swift command-line tools from the terminal without Xcode. Use when a folder has kiln.conf or Package.swift, or when asked to create, build, test or package a macOS app.
+---
+<!-- made by kiln: "kiln skill install" replaces this file -->
+
+EOF
+  skill_body
+}
+
+# For Claude Code. The report does the thinking, so the smallest model at low effort is enough.
+subagent_file() {
+  cat <<'EOF'
+---
+name: kiln-builder
+description: Builds, tests, runs and packages Mac apps with kiln, and fixes simple compile or test errors. Use for any build, test or package step. Give it the project folder and the goal. Not for designing features.
+tools: Bash, Read, Edit, Write, Glob, Grep
+model: haiku
+effort: low
+maxTurns: 40
+skills:
+  - kiln
+---
+<!-- made by kiln: "kiln skill install" replaces this file -->
+
+You run kiln and report the result. Follow these steps in order.
+
+1. Pick one command from the kiln skill's table. Run it as `kiln --agent -C PROJECT_FOLDER COMMAND`.
+2. If `result=ok`, go to step 5.
+3. If `exit` is 3 or 9, go to step 5. A person must act.
+4. Otherwise do what `do=` says. Change only what the issue lines point to. Never delete or weaken
+   a test to make it pass. Run the `next=` command. Go back to step 2. After 3 failed fixes of the
+   same issue, go to step 5.
+5. Stop. Reply with the last report's `result`, `exit`, `artifact` and `issue` lines, then one line
+   for each file you changed.
+EOF
+}
+
+put_file() { # writer path
+  if [ -e "$2" ] && ! grep -q '^<!-- made by kiln' "$2"; then die "$2 exists and kiln did not make it. Nothing was changed there"; fi
+  mkdir -p "$(dirname "$2")"
+  "$1" > "$2"
+  say "Wrote $2"; fact artifact "$2"
+}
+
+cmd_skill() {
+  local root="$HOME"
+  case "${1:-}" in
+    "") skill_file; return 0 ;;
+    install) if [ "${2:-}" = "--project" ]; then root="$PWD"; elif [ $# -gt 1 ]; then die_as 2 "usage: kiln skill [install [--project]]"; fi ;;
+    *) die_as 2 "usage: kiln skill [install [--project]]" ;;
+  esac
+  put_file skill_file "$root/.claude/skills/kiln/SKILL.md"
+  put_file subagent_file "$root/.claude/agents/kiln-builder.md"
+  put_file skill_file "$root/.agents/skills/kiln/SKILL.md"
+}
+
+# Compiler and test failures, one per line, without colours, repeats or the compiler's own flags.
+list_issues() { # log
+  sed -e $'s/\033\\[[0-9;]*m//g' -e $'s/\r$//' "$1" | awk -v a="$PWD/" -v b="$(pwd -P)/" '
+    function put(t) {
+      if (index(t, b) == 1) t = substr(t, length(b) + 1)
+      else if (index(t, a) == 1) t = substr(t, length(a) + 1)
+      if (!(t in seen) && n < 10) { seen[t] = 1; n++; print "issue=" substr(t, 1, 400) }
+    }
+    /^[^ ].*:[0-9]+:[0-9]+: (fatal )?error: / { sub(/: (fatal )?error: /, ": "); put($0); next }
+    / recorded an issue at / { t = $0; sub(/^.* recorded an issue at /, "", t); put(t); next }
+    /^Undefined symbols/ { undefined = 1; next }
+    undefined && /referenced from:/ { t = $0; sub(/^ */, "", t); sub(/, referenced from:.*/, "", t); put("undefined symbol " t); next }
+    /Fatal error: / { put($0); next }
+    /^error: / {
+      if ($0 ~ /nonzero exit code|^error: Build failed|^error: fatalError/) next
+      t = $0; sub(/^error: /, "", t); other[++m] = t
+    }
+    END { if (n == 0) for (i = 1; i <= m; i++) put(other[i]) }'
+}
+
+AGENT_CHILD="" AGENT_TIMER="" AGENT_TMP=""
+agent_stop() {
+  if [ -n "$AGENT_CHILD" ]; then kill -TERM -- "-$AGENT_CHILD" 2>/dev/null || true; fi
+  if [ -n "$AGENT_TIMER" ]; then kill -TERM -- "-$AGENT_TIMER" 2>/dev/null || true; fi
+  if [ -n "$AGENT_TMP" ]; then rm -rf "$AGENT_TMP"; fi
+}
+
+agent_main() { # command [args]
+  local cmd="${1:-help}" status=0 limit="${KILN_TIMEOUT:-540}" logs log again todo next prefix="kiln --agent"
+  case "$cmd" in help|-h|--help) skill_body; return 0 ;; esac
+  if [ "$USE_XCODE" = yes ]; then prefix="$prefix --xcode"; fi
+  if [ -n "$AGENT_DIR" ]; then prefix="$prefix -C $(printf '%q' "$AGENT_DIR")"; fi
+  again="$prefix$(printf ' %q' "$@")"
+
+  logs="${TMPDIR:-/tmp}/kiln-logs-$(id -u)"; logs="${logs//\/\///}"
+  mkdir -p "$logs"
+  log="$logs/$(printf '%s' "$PWD" | cksum | awk '{print $1}')-$(printf '%s' "$cmd" | tr -cd 'a-z').log"
+  AGENT_TMP="$(mktemp -d "${TMPDIR:-/tmp}/kiln-agent.XXXXXX")"
+  trap agent_stop EXIT
+  trap 'exit 130' INT TERM HUP
+  : > "$AGENT_TMP/facts"; : > "$AGENT_TMP/out"
+
+  # Job control gives each job its own process group, so a time-out stops the compiler too.
+  set -m
+  KILN_AGENT="" KILN_FACTS="$AGENT_TMP/facts" KILN_OUT="$AGENT_TMP/out" KILN_USE_XCODE="$USE_XCODE" \
+    /bin/bash "$SELF" "$@" > "$log" 2>&1 < /dev/null &
+  AGENT_CHILD=$!
+  ( sleep "$limit"; : > "$AGENT_TMP/late"; kill -TERM -- "-$AGENT_CHILD" ) > /dev/null 2>&1 < /dev/null &
+  AGENT_TIMER=$!
+  set +m
+  wait "$AGENT_CHILD" 2>/dev/null || status=$?
+  AGENT_CHILD=""
+  if [ -e "$AGENT_TMP/late" ]; then status=124; echo "message=stopped after ${limit}s" >> "$AGENT_TMP/facts"; fi
+
+  todo="Nothing. It worked." next=none
+  case "$status" in
+    0) case "$cmd" in
+         new) next="kiln --agent -C $(printf '%q' "${AGENT_DIR:+$AGENT_DIR/}$(sed -n 's/^created=//p' "$AGENT_TMP/facts")") check"
+              todo="The project is ready. Run next to build and test it." ;;
+         init) next="$prefix check"; todo="Run next to build and test it." ;;
+         build) next="$prefix test"; todo="It compiles. Run next to test it." ;;
+       esac ;;
+    2) next="kiln --agent help"; todo="Correct the command. Run next to see every command." ;;
+    3) todo="Stop. Tell the user to run: kiln setup" ;;
+    4) next="$again"; todo="Fix the issue lines, then run next." ;;
+    5) next="$again"; todo="Fix the code the failed test checks, then run next. Do not weaken the test." ;;
+    6) next="$again"; todo="Fix what message says, then run next."
+       if [ ! -f Package.swift ]; then next=none; todo="Wrong folder. Add -C with the project folder, or make a project: kiln --agent new NAME"
+       elif [ ! -f "$CONF_FILE" ]; then next="$prefix init"; todo="Run next. It sets this package up for kiln."; fi ;;
+    7) next="$again"; todo="Read the issue and output lines, fix the program, then run next." ;;
+    8) next="$again"; todo="Read message and note. Check SIGN_ID in kiln.conf, then run next." ;;
+    9) todo="Stop. Tell the user this step needs a person."
+       if [ "$cmd" = watch ] || [ "$cmd" = debug ]; then next="$prefix check"; todo="Run next instead."; fi ;;
+    124) next="$again"; todo="Run next once more. If it is slow again, stop and tell the user." ;;
+    *) next="$prefix doctor"; todo="Read message and log. Run next to check the tools."
+       if [ "$cmd" = fmt ]; then next="$prefix fmt"; todo="Run next to fix the formatting."; fi ;;
+  esac
+
+  if [ "$status" -eq 0 ]; then echo "result=ok"; else echo "result=fail"; fi
+  printf 'command=%s\nexit=%s\n' "$cmd" "$status"
+  grep '^message=' "$AGENT_TMP/facts" | tail -1 || true
+  grep '^ran=' "$AGENT_TMP/facts" || true
+  if [ "$status" -eq 0 ]; then
+    sed -n 's/^artifact=//p' "$AGENT_TMP/facts" | while IFS= read -r a; do
+      case "$a" in /*) echo "artifact=$a" ;; *) echo "artifact=$PWD/$a" ;; esac
+    done
+  else
+    cat "$log" "$AGENT_TMP/out" > "$AGENT_TMP/all"
+    list_issues "$AGENT_TMP/all" | while IFS= read -r a; do
+      # kiln's own last words are already in message=.
+      grep -qxF "message=${a#issue=}" "$AGENT_TMP/facts" || printf '%s\n' "$a"
+    done
+  fi
+  grep '^note=' "$AGENT_TMP/facts" | awk '!seen[$0]++' || true
+  case "$cmd" in
+    run) sed 's/^/output=/' "$AGENT_TMP/out" | tail -40 ;;
+    doctor|x|identities|space|graft|version|--version|skill|selftest)
+      sed -e $'s/\033\\[[0-9;]*m//g' -e 's/^/output=/' "$log" | tail -40 ;;
+  esac
+  printf 'log=%s\ndo=%s\nnext=%s\n' "$log" "$todo" "$next"
+  return "$status"
+}
+
+# ---------------------------------------------------------------- help
+usage() {
+  cat <<'EOF'
+kiln - Mac development without Xcode
+
+Start     setup [FILE]      install Apple's Command Line Tools (FILE: offline .dmg/.pkg)
+          doctor            what works on this Mac, and what does not
+          selftest          build real sample projects to prove it
+          install [DIR]     put kiln in DIR (default ~/.local/bin)
+Project   new NAME          SwiftUI app; or --cli, --lib
+          init [NAME]       adopt a Swift package you already have (--cli, --lib)
+Work      check             build, sign and test: run it after any edit
+          run [-- ARGS]     build and launch
+          watch [--test]    rebuild and relaunch every time you save
+          test [ARGS]       Swift Testing
+          debug [-- ARGS]   lldb
+          fmt [--check]     swift-format
+Ship      build             --release  --universal
+          bundle            signed .app in dist/
+          pack zip|dmg|pkg  --universal
+          icon PNG [ICNS]   make an .icns
+          identities        signing certificates on this Mac
+Disk      space             what developer files take up
+          clean             delete this project's .build and dist
+Agents    --agent COMMAND   run any command, print a short fixed report, never wait for input
+          -C DIR COMMAND    run in another folder
+          skill             print the agent guide; "skill install" adds it for Claude Code,
+                            Codex and Gemini (--project: this folder only)
+Xcode     graft XCODE.app   borrow an Xcode that lives on another drive
+          x TOOL [ARGS]     run one of its tools
+          --xcode COMMAND   run any kiln command with its toolchain
+
+More: kiln help xcode
+EOF
+}
+
+usage_xcode() {
+  cat <<'EOF'
+What Apple ships only inside Xcode, and what to do instead
+
+  Asset catalogs (.xcassets)     plain PNG/PDF files in Resources/, and ICON= in kiln.conf
+  Storyboards, xibs              SwiftUI, or AppKit in code
+  XCTest                         Swift Testing
+  SwiftUI previews               kiln watch
+  @State on the macOS 27+ SDK    kiln picks an older SDK, or use an @Observable class
+  .metal files at build time     ship the source and call MTLDevice.makeLibrary(source:)
+  .xcodeproj, xcodebuild         Package.swift and kiln.conf
+  iOS SDK, simulators,           no substitute. Keep Xcode on an external drive:
+  Instruments, App Store           kiln graft /Volumes/DRIVE/Xcode.app
+                                   kiln x simctl list
+EOF
+}
+
+main() {
+  if [ "${KILN_USE_XCODE:-}" = yes ]; then USE_XCODE=yes; fi
+  local agent="${KILN_AGENT:-}"
+  while :; do case "${1:-}" in
+    --xcode) USE_XCODE=yes; shift ;;
+    --agent) agent=1; shift ;;
+    -C) [ -n "${2:-}" ] || die_as 2 "usage: kiln -C DIR COMMAND"
+        AGENT_DIR="$2"; shift 2 ;;
+    *) break ;;
+  esac; done
+  SELF="$(cd "$(dirname "$0")" && pwd -P)/$(basename "$0")"
+  if [ -n "$AGENT_DIR" ]; then
+    if ! cd "$AGENT_DIR" 2>/dev/null; then
+      if [ -n "$agent" ]; then
+        printf 'result=fail\ncommand=%s\nexit=2\nmessage=no folder %s\nlog=none\ndo=Correct the folder after -C.\nnext=none\n' "${1:-help}" "$AGENT_DIR"
+        exit 2
+      fi
+      die_as 2 "no folder $AGENT_DIR"
+    fi
+  fi
+  if [ -n "$agent" ] && [ -z "${KILN_FACTS:-}" ]; then
+    local status=0; agent_main ${1+"$@"} || status=$?
+    exit "$status"
+  fi
+  local cmd="${1:-help}"; [ $# -eq 0 ] || shift
+  case "$cmd" in
+    help|-h|--help) if [ "${1:-}" = xcode ]; then usage_xcode; else usage; fi; return 0 ;;
+    version|--version) printf 'kiln %s\n' "$KILN_VERSION"; return 0 ;;
+  esac
+  [ "$(uname -s)" = Darwin ] || die "kiln runs on macOS"
+  case "$cmd" in
+    setup|doctor|selftest|install|new|init|check|skill|run|watch|test|debug|fmt|build|bundle|pack|icon|identities|space|clean|graft|x)
+      "cmd_$cmd" ${1+"$@"} ;;
+    *) usage >&2; die_as 2 "unknown command: $cmd" ;;
+  esac
+}
+
+main ${1+"$@"}

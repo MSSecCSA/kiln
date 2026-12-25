@@ -1,0 +1,7 @@
+.DS_Store
+.build/
+dist/
+
+# Local agent session files
+.claude/
+.remember/
