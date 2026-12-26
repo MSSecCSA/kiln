@@ -49,6 +49,7 @@ Each one comes from something that happened, not from theory.
 | `check` passed for an old build, and for a project with no tests | `ok` needs the right program and tests that really ran |
 | 100+ tests passed, but reading the code showed a message being cleared before anyone could see it. The test called the model, not the steps the screen takes | Test the same sequence of calls the screen makes |
 | A "test text" passed because it used the typed number, not the one saved in the app's data | A test must go through the saved data it claims to check |
+| A test for "switching modes loses nothing" passed while the new screen hid steps from the user. It checked the data, not what was shown | Also test that everything in the data appears on the screen |
 | Repeated password prompts appeared only when a person opened the app | A person clicks through the app before each release |
 | Agents' "all fixed" reports were sometimes wrong, though their tests passed | Ask for the test failing first, then read the change itself |
 
@@ -80,7 +81,9 @@ Not approved. Each needs the owner's yes and room under the line limit.
 
 1. **Say how many tests ran.** Agents search the log for the count after `check`, because the report leaves it out.
 2. **One guide line on testing what the screen does,** from the table above.
-3. **0.4.0: apps for other people's Macs.** Timestamps, signed packages and notarization help. Needs a paid Developer ID, and a
+3. **Show a failed test's own message.** `issue=` gives the failed check but drops the explanation written beside it, so agents
+   have to open the log.
+4. **0.4.0: apps for other people's Macs.** Timestamps, signed packages and notarization help. Needs a paid Developer ID, and a
    decision on whether Apple's notary service fits the "no cloud" rule.
 
 ## Not tested yet
