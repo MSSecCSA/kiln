@@ -17,6 +17,8 @@ One Bash script. No dependencies. Made for AI agents, comfortable for people.
 kiln turns a Swift package into a signed `.app`, `.dmg`, `.pkg` or command-line tool. It drives the
 compilers in Apple's Command Line Tools, so you can skip the full Xcode install.
 
+The goal is an ultra-light stand-in for Xcode that command-line and IDE agents can drive from first edit to finished app.
+
 > [!IMPORTANT]
 > kiln finishes apps for **your** Mac. Giving them to other people needs Apple notarization, which kiln does not support
 > or verify yet.
@@ -355,7 +357,9 @@ kiln has no auto-update, no hooks and no remote templates, on purpose.
 
 ## Working on kiln
 
-Everything is in the one [`kiln`](kiln) file. Keep it that way, and keep it compatible with Bash 3.2, the version that
+[`AGENTS.md`](AGENTS.md) has the goal, the lessons learned, and the ideas already turned down. Read it before you change anything.
+
+The whole tool is the one [`kiln`](kiln) file. Keep it that way, and keep it compatible with Bash 3.2, the version that
 ships with macOS.
 
 ```sh
