@@ -1519,6 +1519,8 @@ A first build or a release can take minutes. Give the shell command a 10 minute 
 - Never use `#Preview`, `@Entry` or `@Model`. Their compiler plugins ship only with Xcode.
 - Tests: `import Testing`, `@Test`, `#expect`. Not XCTest.
 - Images: PNG or PDF files in `Resources/`, not `.xcassets`. App icon: `ICON=icon.png` in kiln.conf.
+- Keychain: macOS asks for the user's password again after each changed build. Read an item once per launch and keep it
+  in memory. In tests and demo modes use a fake store. Never try to turn the question off.
 - Version, bundle ID and icon are in `kiln.conf`. Plain KEY=VALUE, no quotes. Files it names must be inside the project.
 EOF
 }
@@ -1593,6 +1595,7 @@ import Testing
 
 A passing test means only that the image was made. Use sample data, never real accounts or passwords.
 Menus, the window's title bar and animations are not in the image.
+Keep `.background(.background)`. Without it the image is see-through, and white dark-mode text looks blank.
 EOF
 }
 

@@ -310,6 +310,9 @@ and Apple's notarization service. kiln can sign with a Developer ID, but not yet
 `run` signs the app for this Mac only, and macOS sees each change as a new app. For Accessibility or Screen Recording apps,
 run `kiln bundle` in a terminal with your own `SIGN_ID`, approve it, and open the app from `dist/`.
 
+Apps that use the Keychain ask for your password again for the same reason. Each read can ask, so the app should read an
+item once per launch and keep it in memory.
+
 ### `Bundle.module` finds nothing
 
 Toolchains older than Swift 6.4 may not look inside an `.app`. If kiln warns about it, load the file with `Bundle.main`.
@@ -364,7 +367,7 @@ kiln skill install         # update the agent files, if the guide changed
 ```
 
 The report keys and exit codes are a contract with agents. If you change one, update `skill_body` in the script and
-the tables above to match. Keep it under 1,850
+the tables above to match. Keep it under 1,950
 lines, selftest included. Cut features before security checks.
 
 ## Changes
@@ -376,7 +379,7 @@ lines, selftest included. Cut features before security checks.
 - An app or package replaces the previous one only when it is finished and checked. A failed release leaves the old one alone.
 - `run` reports a crash at once, and ends an app that will not quit.
 - `kiln setup FILE` refuses installers that Apple did not sign itself.
-- New: `kiln help snapshot`.
+- New: `kiln help snapshot`, and advice for agents on apps that use the Keychain.
 
 **Going back to 0.2.0:** `git checkout v0.2.0 && bash kiln install && kiln skill install`
 
