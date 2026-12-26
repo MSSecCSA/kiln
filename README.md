@@ -252,7 +252,7 @@ ICON=icon.png
 | `KIND` | `app`, `cli` or `lib` | `app` |
 | `BUNDLE_ID` | Unique ID, such as `com.example.demo` | required, except for `lib` |
 | `VERSION`, `BUILD` | Version people see, and build number | `1.0.0`, `1` |
-| `MIN_MACOS` | Oldest macOS version, written to Info.plist. Cannot be older than `Package.swift` says | `14.0` |
+| `MIN_MACOS` | Oldest macOS version, written to Info.plist. If the app needs a newer one, kiln uses that and says so | `14.0` |
 | `ICON` | A square PNG (1024×1024 is best) or an `.icns` | none |
 | `RESOURCES` | Folder copied into the app | `Resources` |
 | `INFO_PLIST` | A base Info.plist, for extra keys such as privacy descriptions | none |
@@ -330,7 +330,8 @@ kiln has no accounts and no telemetry, and makes no network requests itself. Thr
 - **Letting an agent run `kiln --agent *` lets it run any code as you.** `check`, `test` and `run` execute the project's own
   code. Keep your agent's sandbox on, and use kiln only on projects you trust.
 - **What kiln does protect:** `kiln.conf`, folder names and program output cannot forge the `do=` and `next=` lines, and
-  settings and links in a project cannot point kiln's own copies and deletes outside it.
+  settings and links in a project cannot point kiln's own copies and deletes outside it. One exception: `.build` itself may be a
+  link, because people keep it on another drive, and kiln then writes its small cache file there.
 - **What it does not:** it does not contain project code. Code that runs as you can still change your files, or kiln itself.
 - **Signing:** a project names its signing identity, so kiln asks you at the terminal every time before it uses a real one.
   That is consent, not a barrier: a program already running as you could fake it. Unattended release scripts will stop there.
@@ -368,7 +369,6 @@ lines, selftest included. Cut features before security checks.
 
 **May need a change in your project**
 - `RESOURCES`, `ICON`, `INFO_PLIST` and `ENTITLEMENTS` must be inside the project. Copy shared files in.
-- `MIN_MACOS` must not be older than the app really supports. The message gives the right value.
 - `pack` needs an up-to-date `Package.resolved` when the package has remote dependencies.
 - Signing with a real identity asks a person each time, so unattended release scripts stop with code `9`.
 - `check` and `run` always sign for this Mac only.
