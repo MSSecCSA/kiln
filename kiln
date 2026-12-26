@@ -97,6 +97,11 @@ SWIFT
     "$TMP_ROOT/probe.swift" >/dev/null 2>&1
 }
 
+# Packages can keep code in any folder, or symlink it (-S), so search the whole project.
+swift_files_match() {
+  grep -rqsSE --include='*.swift' --exclude-dir=.build --exclude-dir=dist --exclude-dir=.git "$1" .
+}
+
 # From the macOS 27 SDK on, SwiftUI's @State is a macro whose compiler plugin ships
 # only inside Xcode. An older SDK next to it still compiles @State, so find one.
 choose_sdk() {
@@ -104,8 +109,7 @@ choose_sdk() {
   SDKROOT="$(xcrun --sdk macosx --show-sdk-path 2>/dev/null)" || die_as 3 "no macOS SDK found. Run: kiln doctor"
   export SDKROOT
   is_clt || return 0
-  [ -d Sources ] || return 0
-  grep -rqE --include='*.swift' '@State([^A-Za-z0-9_]|$)' Sources || return 0
+  swift_files_match '@State([^A-Za-z0-9_]|$)' || return 0
 
   local key cache sdk
   cache="$STATE_DIR/state-sdk"
@@ -118,8 +122,8 @@ choose_sdk() {
   while IFS= read -r sdk; do
     [ -n "$sdk" ] || continue
     if sdk_handles_state "$sdk"; then
-      mkdir -p "$STATE_DIR"
-      printf '%s %s\n' "$key" "$sdk" > "$cache"
+      # Only a shortcut for next time. A sandbox may forbid writing it.
+      { mkdir -p "$STATE_DIR" && printf '%s %s\n' "$key" "$sdk" > "$cache"; } 2>/dev/null || true
       SDKROOT="$sdk"
       say "Using $(basename "$sdk")"
       return 0
@@ -129,6 +133,18 @@ $(list_sdks)
 EOF
   warn "no installed SDK can compile @State without Xcode's SwiftUIMacros plugin."
   warn "Move that state into an @Observable class, or build with: kiln --xcode build"
+}
+
+# SwiftPM starts its own sandbox, and macOS refuses one sandbox inside another. Agent CLIs often
+# run commands in a sandbox, so in that case skip SwiftPM's. The outer one still applies.
+NESTED=""
+swiftpm() { # build|test [args]
+  local verb="$1"; shift
+  if [ -z "$NESTED" ]; then
+    if sandbox-exec -p '(version 1)(allow default)' /usr/bin/true >/dev/null 2>&1; then NESTED=no; else NESTED=yes; fi
+  fi
+  if [ "$NESTED" = yes ]; then fact nested yes; set -- --disable-sandbox ${1+"$@"}; fi
+  "$SWIFT" "$verb" ${1+"$@"}
 }
 
 # Run a compiler command, keep its output, and explain the failures Xcode's absence causes.
@@ -142,7 +158,7 @@ run_explained() {
     grep -oE "plugin for module '[A-Za-z]+'" "$log" | sort -u | sed 's/^/    /' >&2
     warn "Typical causes: #Preview, @Entry, @Model, @State on a new SDK. Remove it, or use: kiln --xcode ..."
   fi
-  if grep -q "no such module 'XCTest'" "$log"; then
+  if grep -qE "(no such module|unable to resolve module dependency:) 'XCTest'" "$log"; then
     warn "XCTest ships only with Xcode. Swift Testing (import Testing) works without it."
   fi
   if grep -qE "no such module '(UIKit|WatchKit|ARKit)'" "$log"; then
@@ -385,7 +401,7 @@ find_bin_dir() { # sets BIN_DIR
     BIN_DIR="$(sed -n 2p "$cache")"
     if [ -d "$BIN_DIR" ]; then return 0; fi
   fi
-  BIN_DIR="$("$SWIFT" build -c "$CONFIG" --show-bin-path)" || die_as 4 "SwiftPM did not report its output folder"
+  BIN_DIR="$(swiftpm build -c "$CONFIG" --show-bin-path)" || die_as 4 "SwiftPM did not report its output folder"
   mkdir -p .build/kiln
   printf '%s\n%s\n' "$key" "$BIN_DIR" > "$cache"
 }
@@ -394,7 +410,7 @@ do_build() { # sets BIN_DIR, and BUILT for executables
   need_dev; choose_sdk
   say "Building $NAME ($CONFIG$( [ "$UNIVERSAL" = no ] || printf ', universal'))"
   if [ "$UNIVERSAL" = no ]; then
-    run_explained "$SWIFT" build -c "$CONFIG" || die_as 4 "build failed"
+    run_explained swiftpm build -c "$CONFIG" || die_as 4 "build failed"
     find_bin_dir
     BUILT="$BIN_DIR/$NAME"
   else
@@ -405,9 +421,9 @@ do_build() { # sets BIN_DIR, and BUILT for executables
     local arch dir
     local slices=()
     for arch in arm64 x86_64; do
-      run_explained "$SWIFT" build -c "$CONFIG" --arch "$arch" --scratch-path ".build/kiln-$arch" \
+      run_explained swiftpm build -c "$CONFIG" --arch "$arch" --scratch-path ".build/kiln-$arch" \
         || die_as 4 "$arch build failed"
-      dir="$("$SWIFT" build -c "$CONFIG" --arch "$arch" --scratch-path ".build/kiln-$arch" --show-bin-path)"
+      dir="$(swiftpm build -c "$CONFIG" --arch "$arch" --scratch-path ".build/kiln-$arch" --show-bin-path)"
       [ -f "$dir/$NAME" ] || die_as 6 "no executable named $NAME in $dir. Check NAME in $CONF_FILE"
       slices+=("$dir/$NAME")
       if [ "$arch" = "$(uname -m)" ] || [ -z "$BIN_DIR" ]; then BIN_DIR="$dir"; fi
@@ -598,7 +614,8 @@ cmd_check() {
   load_conf; do_build
   if [ "$KIND" = app ]; then do_bundle; fact artifact "$APP"
   elif [ "$KIND" = cli ]; then fact artifact "$BUILT"; fi
-  if [ -d Tests ]; then ( cmd_test ) || exit $?; else warn "no Tests folder, so nothing was tested"; fi
+  if grep -q '\.testTarget' Package.swift; then ( cmd_test ) || exit $?
+  else warn "Package.swift has no test target, so nothing was tested"; fi
   say "Check passed"
 }
 
@@ -619,7 +636,7 @@ cmd_test() {
   load_conf; need_dev; choose_sdk
   local args fw lib plug
   # Own folder: these flags must not leak into the app, or force it to rebuild.
-  args=(test --scratch-path .build/kiln-test)
+  args=(--scratch-path .build/kiln-test)
   if is_clt; then
     fw="$DEV/Library/Developer/Frameworks"
     lib="$DEV/Library/Developer/usr/lib"
@@ -630,7 +647,11 @@ cmd_test() {
     if [ -d "$plug" ]; then args+=(-Xswiftc -plugin-path -Xswiftc "$plug"); fi
   fi
   say "Testing $NAME"
-  run_explained "$SWIFT" "${args[@]}" ${1+"$@"} || die_as 5 "tests failed"
+  if ! run_explained swiftpm test "${args[@]}" ${1+"$@"}; then
+    # No test run in the log means it never got past the compiler.
+    grep -q 'Test run started' "$TMP_ROOT/build.log" || die_as 4 "the code or its tests do not compile"
+    die_as 5 "tests failed"
+  fi
 }
 
 no_agents() { [ -z "${KILN_FACTS:-}" ] || die_as 9 "$1, so agents cannot use this command"; }
@@ -678,7 +699,11 @@ cmd_fmt() {
   local mode="format --in-place" paths p
   if [ "${1:-}" = "--check" ]; then mode="lint --strict"; fi
   paths=()
-  for p in Package.swift Sources Tests; do if [ -e "$p" ]; then paths+=("$p"); fi; done
+  if [ -e Package.swift ]; then paths+=(Package.swift); fi
+  for p in */; do
+    case "$p" in dist/) continue ;; esac
+    if [ -n "$(find "$p" -name '*.swift' -print 2>/dev/null | head -1)" ]; then paths+=("${p%/}"); fi
+  done
   [ "${#paths[@]}" -gt 0 ] || die_as 6 "nothing to format here"
   xcrun --find swift-format >/dev/null 2>&1 || die_as 3 "this toolchain has no swift-format. It arrived with Swift 6"
   # shellcheck disable=SC2086
@@ -886,6 +911,23 @@ EOF
       [ "$hit" = yes ] || { echo "missing: $want"; return 1; }
     done
   }
+  other_layout() { # same app with @State, but not in Sources/ and Tests/
+    mkdir Flat; cp -R Demo/Package.swift Demo/kiln.conf Demo/Resources Flat/
+    cp -R Demo/Sources Flat/Code; cp -R Demo/Tests Flat/Checks
+    sed -i '' -e 's|arget(name: "Demo", dependencies: \["DemoCore"\])|arget(name: "Demo", dependencies: ["DemoCore"], path: "Code/Demo")|' \
+      -e 's|\.target(name: "DemoCore")|.target(name: "DemoCore", path: "Code/DemoCore")|' \
+      -e 's|dependencies: \["DemoCore"\]),$|dependencies: ["DemoCore"], path: "Checks/DemoCoreTests"),|' Flat/Package.swift
+  }
+  sandboxed() { # may write only to temporary folders, like the sandbox of an agent CLI
+    KILN_HOME="$HOME/.config/kiln-selftest" sandbox-exec -p '(version 1)(allow default)(deny file-write*)
+      (allow file-write* (subpath "/private/tmp") (subpath "/private/var/folders") (subpath "/dev"))' \
+      /bin/bash "$self" --agent -C "$1" "$2"
+  }
+  sandbox_note() { # the command itself is meant to fail
+    local report; report="$(sandboxed Tool test || true)"; printf '%s\n' "$report"
+    case "$report" in *"do=Run next outside your sandbox"*) return 0 ;; *) return 1 ;; esac
+  }
+  tests_ran() { in_dir "$1" test 2>&1 | grep -q 'Test run with [1-9].* passed'; }
   break_test() { sed -i '' 's/Hello, Mac!/Bye/' Tool/Tests/ToolCoreTests/GreetingTests.swift; }
   break_code() { echo 'let bad: Int = "x"' > Tool/Sources/ToolCore/Bad.swift; }
   printf 'Building real projects in a temporary folder. The first run takes a few minutes.\n'
@@ -901,12 +943,18 @@ EOF
   step ".pkg"                       in_dir Demo pack pkg
   add_state
   step "SwiftUI @State compiles"    in_dir Demo build
+  other_layout
+  step "code in other folders"      reports Flat check result=ok exit=0
+  step "and its tests really ran"   tests_ran Flat
   step "agent report: pass"         reports Tool check result=ok exit=0 next=none
   step "agent report: app launches" reports Demo run result=ok exit=0
   break_test
   step "agent report: failed test"  reports Tool check result=fail exit=5 "next=kiln --agent -C Tool check"
+  step "sandbox failures explained" sandbox_note
   break_code
   step "agent report: bad code"     reports Tool check result=fail exit=4 "issue=Sources/ToolCore/Bad.swift:1:16: *"
+  step "bad code is not a failed test" reports Tool test result=fail exit=4
+  step "inside an agent's sandbox"  sandboxed Flat check
   step "agent report: needs person" reports Tool watch result=fail exit=9
   if [ "$fails" -eq 0 ]; then say "All good"; else die "$fails check(s) failed"; fi
 }
@@ -992,6 +1040,7 @@ next=kiln --agent check
 | 9 | This command needs a person |
 | 124 | Took too long |
 
+If `note` says the command ran inside a sandbox, run it again outside before you change code.
 A first build can take a minute or more. Give the shell command a 10 minute limit.
 
 ## Code that compiles without Xcode
@@ -1001,6 +1050,19 @@ A first build can take a minute or more. Give the shell command a 10 minute limi
 - Tests: `import Testing`, `@Test`, `#expect`. Not XCTest.
 - Images: PNG or PDF files in `Resources/`, not `.xcassets`. App icon: `ICON=icon.png` in kiln.conf.
 - Settings such as version, bundle ID and icon are in `kiln.conf`. Plain KEY=VALUE, no quotes.
+- Code that already uses `@State` is fine if `kiln --agent check` passes. kiln picks an SDK that compiles it.
+
+## Use kiln on an app that has an .xcodeproj
+
+Leave the .xcodeproj and the source files where they are. Work in the folder that holds the .xcodeproj.
+
+1. Write `Package.swift` with an `.executableTarget` named after the app. Set `path:` to its source folder and
+   list `.xcassets` and `.entitlements` in `exclude:`. Add a `.testTarget` with `path:` set to the test folder.
+2. Run `kiln --agent init`. Copy the bundle ID, version and minimum macOS from the .xcodeproj into `kiln.conf`.
+   Set `ENTITLEMENTS=` to the .entitlements file.
+3. `INFOPLIST_KEY_*` build settings become keys in an `Info.plist` next to `Package.swift`. Set `INFO_PLIST=Info.plist`.
+4. Change XCTest tests to Swift Testing. Keep every test and every check.
+5. Run `kiln --agent check`, then `kiln --agent run`.
 EOF
 }
 
@@ -1140,6 +1202,13 @@ agent_main() { # command [args]
     *) next="$prefix doctor"; todo="Read message and log. Run next to check the tools."
        if [ "$cmd" = fmt ]; then next="$prefix fmt"; todo="Run next to fix the formatting."; fi ;;
   esac
+
+  # Keychain, disk images and apps with their own sandbox fail inside another one. That is not a bug
+  # in the project, so rule it out before anyone edits code.
+  case "$status" in 5|7|8) if grep -q '^nested=yes' "$AGENT_TMP/facts"; then
+    echo "note=this ran inside a sandbox, where Keychain access, .dmg files and launching sandboxed apps fail" >> "$AGENT_TMP/facts"
+    todo="Run next outside your sandbox before changing any code. Ask for permission if you need it. If it still fails there: $todo"
+  fi ;; esac
 
   if [ "$status" -eq 0 ]; then echo "result=ok"; else echo "result=fail"; fi
   printf 'command=%s\nexit=%s\n' "$cmd" "$status"

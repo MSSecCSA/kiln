@@ -6,7 +6,7 @@
 
 One Bash script. No dependencies. Made for AI agents, comfortable for people.
 
-![macOS](https://img.shields.io/badge/macOS-Swift_6-F05138?logo=swift&logoColor=white) ![Bash 3.2](https://img.shields.io/badge/Bash-3.2-4EAA25?logo=gnubash&logoColor=white) ![One file, 52 KB](https://img.shields.io/badge/one_file-52_KB-0A7BBB) ![No telemetry](https://img.shields.io/badge/telemetry-none-555555)
+![macOS](https://img.shields.io/badge/macOS-Swift_6-F05138?logo=swift&logoColor=white) ![Bash 3.2](https://img.shields.io/badge/Bash-3.2-4EAA25?logo=gnubash&logoColor=white) ![One file, 56 KB](https://img.shields.io/badge/one_file-56_KB-0A7BBB) ![No telemetry](https://img.shields.io/badge/telemetry-none-555555)
 
 [Quick start](#quick-start) · [For agents](#for-agents) · [Commands](#commands) · [Settings](#settings) · [Limits](#what-still-needs-xcode) · [Troubleshooting](#troubleshooting)
 
@@ -60,6 +60,24 @@ kiln check
 ```
 
 kiln reads `Package.swift`. It does not read `.xcodeproj` files.
+
+</details>
+
+<details>
+<summary><b>I have an Xcode project</b></summary>
+
+<br>
+
+You can keep the `.xcodeproj` and add kiln beside it. The code stays where it is:
+
+1. Write a `Package.swift` whose targets use `path:` to point at your existing folders. Put `.xcassets` and
+   `.entitlements` files in `exclude:`.
+2. Run `kiln init`, then copy the bundle ID, version and entitlements path into `kiln.conf`.
+3. Move any `INFOPLIST_KEY_*` build settings into an `Info.plist`, and set `INFO_PLIST=Info.plist`.
+4. Convert XCTest tests to Swift Testing. Xcode 16 and later runs those too.
+5. Run `kiln check`.
+
+An agent can do this for you: the steps are in the guide that `kiln skill` prints.
 
 </details>
 
@@ -173,6 +191,8 @@ Keys always come in this order:
 - **Allow enough time.** A first build can take a minute or more, so give the shell command a 10 minute limit.
 - **`run` opens apps briefly.** An app has to stay open for 5 seconds, then kiln closes it. Change that with `KILN_RUN_SECONDS`.
 - **Some commands are refused.** `watch`, `debug` and installing Apple's tools need a person, so they return code `9`.
+- **It works inside an agent's sandbox,** with three exceptions: Keychain access, `.dmg` files and launching an app that
+  has its own sandbox. If one of those may be the cause of a failure, `do=` says to try again outside the sandbox first.
 - **Working in another folder?** Put `-C DIR` after `--agent`: `kiln --agent -C Demo check`
 
 ## Commands
