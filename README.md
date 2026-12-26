@@ -6,7 +6,7 @@
 
 One Bash script. No dependencies. Made for AI agents, comfortable for people.
 
-![macOS](https://img.shields.io/badge/macOS-Swift_6-F05138?logo=swift&logoColor=white) ![Bash 3.2](https://img.shields.io/badge/Bash-3.2-4EAA25?logo=gnubash&logoColor=white) ![One file, 86 KB](https://img.shields.io/badge/one_file-86_KB-0A7BBB) ![No telemetry](https://img.shields.io/badge/telemetry-none-555555)
+![macOS](https://img.shields.io/badge/macOS-Swift_6-F05138?logo=swift&logoColor=white) ![Bash 3.2](https://img.shields.io/badge/Bash-3.2-4EAA25?logo=gnubash&logoColor=white) ![One file, 88 KB](https://img.shields.io/badge/one_file-88_KB-0A7BBB) ![No telemetry](https://img.shields.io/badge/telemetry-none-555555)
 
 [Quick start](#quick-start) · [For agents](#for-agents) · [Commands](#commands) · [Settings](#settings) · [Limits](#what-still-needs-xcode) · [Security](#security) · [Troubleshooting](#troubleshooting)
 
