@@ -6,7 +6,7 @@
 
 One Bash script. No dependencies. Made for AI agents, comfortable for people.
 
-![macOS](https://img.shields.io/badge/macOS-Swift_6-F05138?logo=swift&logoColor=white) ![Bash 3.2](https://img.shields.io/badge/Bash-3.2-4EAA25?logo=gnubash&logoColor=white) ![One file, 88 KB](https://img.shields.io/badge/one_file-88_KB-0A7BBB) ![No telemetry](https://img.shields.io/badge/telemetry-none-555555)
+![macOS](https://img.shields.io/badge/macOS-Swift_6-F05138?logo=swift&logoColor=white) ![Bash 3.2](https://img.shields.io/badge/Bash-3.2-4EAA25?logo=gnubash&logoColor=white) ![One file, 94 KB](https://img.shields.io/badge/one_file-94_KB-0A7BBB) ![No telemetry](https://img.shields.io/badge/telemetry-none-555555)
 
 [Quick start](#quick-start) · [For agents](#for-agents) · [Commands](#commands) · [Settings](#settings) · [Limits](#what-still-needs-xcode) · [Security](#security) · [Troubleshooting](#troubleshooting)
 
@@ -136,7 +136,7 @@ When it works:
 result=ok
 command=check
 exit=0
-artifact=/work/Demo/dist/Demo.app
+artifact=/work/Demo/.build/kiln/test.build/Demo.app
 log=/path/to/full.log
 do=Builds and tests pass. Not launched. Before you finish, run: kiln --agent run
 next=none
@@ -193,12 +193,15 @@ Keys always come in this order:
 
 - **It always ends.** Agent mode never waits for input, and stops after 540 seconds. Change that with `KILN_TIMEOUT` (at most 580).
 - **Allow enough time.** A first build can take a minute or more, so give the shell command a 10 minute limit.
-- **`run` opens apps briefly.** An app has to stay open for 5 seconds, then kiln closes it. Change that with `KILN_RUN_SECONDS`.
+- **`run` opens apps briefly.** An app has to stay open for 5 seconds, then kiln closes it. A crash is reported at once.
+  Change the time with `KILN_RUN_SECONDS`.
+- **An agent can look at a screen.** `kiln --agent help snapshot` shows how to save a SwiftUI view as an image.
 - **Some commands are refused.** `watch`, `debug`, `graft`, installing Apple's tools and signing with a real identity need
   a person, so they return code `9`.
 - **It works inside an agent's sandbox,** with three exceptions: Keychain access, `.dmg` files and launching an app that
   has its own sandbox. If one of those may be the cause of a failure, `do=` says to ask the user. The agent never decides that.
-- **One command per project at a time.** Parallel runs share `dist/` and can disturb each other.
+- **One command per project at a time.** Parallel runs share the build folder, so they wait for or disturb each other.
+  A finished app or package is always whole.
 - **Working in another folder?** Put `-C DIR` after `--agent`: `kiln --agent -C Demo check`
 
 ## Commands
@@ -225,7 +228,7 @@ Keys always come in this order:
 | **Disk** | `space` | Show what developer files take up. Deletes nothing |
 | | `clean` | Delete this project's `.build` and `dist` |
 | **Agents** | `skill [install]` | Print or install the agent guide |
-| | `help TOPIC` | `adopt`, `crash` or `xcode` |
+| | `help TOPIC` | `adopt`, `crash`, `snapshot` or `xcode` |
 | **Xcode** | `graft XCODE.app` | Borrow an Xcode that lives on another drive |
 | | `x TOOL [ARGS]` | Run one of its tools |
 
@@ -331,10 +334,11 @@ kiln has no accounts and no telemetry, and makes no network requests itself. Thr
   code. Keep your agent's sandbox on, and use kiln only on projects you trust.
 - **What kiln does protect:** `kiln.conf`, folder names and program output cannot forge the `do=` and `next=` lines, and
   settings and links in a project cannot point kiln's own copies and deletes outside it. One exception: `.build` itself may be a
-  link, because people keep it on another drive, and kiln then writes its small cache file there.
+  link, because people keep it on another drive, and kiln then writes its test builds there.
 - **What it does not:** it does not contain project code. Code that runs as you can still change your files, or kiln itself.
 - **Signing:** a project names its signing identity, so kiln asks you at the terminal every time before it uses a real one.
   That is consent, not a barrier: a program already running as you could fake it. Unattended release scripts will stop there.
+- **Offline setup:** `kiln setup FILE` installs only packages that carry Apple's own software signature.
 - **Secrets:** `bundle` and `pack` refuse `.env`, `.p8`, `.p12` and SSH key files inside the app. Other secrets are not detected.
 - **Agents in a cloned project:** a project can carry its own `.claude/agents/kiln-builder.md`, which Claude Code prefers over
   yours. Read it first.
@@ -364,6 +368,17 @@ the tables above to match. Keep it under 1,850
 lines, selftest included. Cut features before security checks.
 
 ## Changes
+
+### 0.3.0
+
+- **Only releases go in `dist/`.** `check`, `run`, `watch` and `debug` now keep their app in `.build/kiln/test.build/`, so a
+  test build can no longer replace a release. An app already in `dist/` may be an old test build: run `kiln bundle` to replace it.
+- An app or package replaces the previous one only when it is finished and checked. A failed release leaves the old one alone.
+- `run` reports a crash at once, and ends an app that will not quit.
+- `kiln setup FILE` refuses installers that Apple did not sign itself.
+- New: `kiln help snapshot`.
+
+**Going back to 0.2.0:** `git checkout v0.2.0 && bash kiln install && kiln skill install`
 
 ### 0.2.0
 

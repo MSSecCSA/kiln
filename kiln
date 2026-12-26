@@ -5,7 +5,7 @@
 set -euo pipefail
 unset CDPATH # with it, "cd DIR" can land in another project
 
-KILN_VERSION="0.2.0"
+KILN_VERSION="0.3.0"
 CLT_DIR="/Library/Developer/CommandLineTools"
 CONF_FILE="kiln.conf"
 STATE_DIR="${KILN_HOME:-$HOME/.config/kiln}"
@@ -39,8 +39,11 @@ confirm() {
   case "$answer" in y|Y|yes|YES) return 0 ;; *) return 1 ;; esac
 }
 
-TMP_ROOT=""
-cleanup() { if [ -n "$TMP_ROOT" ]; then rm -rf "$TMP_ROOT"; fi; }
+TMP_ROOT="" STAGE=""
+cleanup() {
+  if [ -n "$TMP_ROOT" ]; then rm -rf "$TMP_ROOT"; TMP_ROOT=""; fi
+  if [ -n "$STAGE" ]; then rm -rf "$STAGE"; STAGE=""; fi
+}
 trap cleanup EXIT
 make_tmp() {
   # Agent mode: inside the parent's folder, so that a time-out cannot leave it behind.
@@ -614,6 +617,30 @@ compile_catalog() { # Assets.xcassets resources-dir
 
 # ---------------------------------------------------------------- bundle / sign
 APP=""
+TEST_APPS=.build/kiln/test.build # check, run, watch and debug. A dot cannot be in NAME, so nothing else is called this
+
+# New apps and packages are finished in a private folder next to their final place, then moved in.
+# A failure leaves the previous one alone, and a second kiln never sees half of one.
+open_stage() { # final folder
+  no_link "${1%/*}"; no_link "$1" # checked here, because the build just ran project code
+  mkdir -p "$1"
+  find "$1" -maxdepth 1 -name '.new.*' -mmin +60 -exec rm -rf {} + 2>/dev/null || true # left by a run that was killed
+  STAGE="$(mktemp -d "$1/.new.XXXXXX")"
+}
+
+place() { # name in STAGE, final folder
+  local n=0 old=""
+  no_link "$2/$1"
+  while [ "$n" -lt 40 ]; do
+    n=$((n + 1))
+    if [ -d "$2/$1" ] && mv "$2/$1" "$STAGE/old.$n" 2>/dev/null; then old="$STAGE/old.$n"; fi
+    # If another kiln put its app here in between, mv fails instead of mixing the two.
+    if mv -f "$STAGE/$1" "$2/" 2>/dev/null; then rm -rf "$STAGE"/old.*; return 0; fi
+    sleep "0.0$((RANDOM % 90 + 10))" # not in step with the other one
+  done
+  [ -e "$2/$1" ] || [ -z "$old" ] || mv "$old" "$2/$1"
+  die_as 8 "could not write $2/$1"
+}
 
 SIGN_AS="-" # stays local unless a person approves the real identity for this one release
 
@@ -661,13 +688,11 @@ signing_notes() { # zip|dmg|pkg|app
 
 set_plist() { plutil -replace "$2" "$3" "$4" "$1" || die "could not set $2 in Info.plist"; }
 
-do_bundle() { # sets APP
-  [ "$KIND" = app ] || die_as 2 "KIND=$KIND has no .app bundle"
-  local contents plist item found accessor
-  APP="dist/$NAME.app"
-  contents="$APP/Contents"; plist="$contents/Info.plist"
-  no_link dist; no_link "$APP" # checked here, because the build just ran project code
-  rm -rf "$APP"
+do_bundle() { # makes a finished app in STAGE, and sets APP to where it belongs
+  local contents plist item found accessor app dir="$TEST_APPS"
+  if [ "$SHIPPING" = yes ]; then dir=dist; fi
+  open_stage "$dir"; APP="$dir/$NAME.app"; app="$STAGE/$NAME.app"
+  contents="$app/Contents"; plist="$contents/Info.plist"
   mkdir -p "$contents/MacOS" "$contents/Resources"
   cp "$BUILT" "$contents/MacOS/$NAME"
 
@@ -728,24 +753,25 @@ do_bundle() { # sets APP
   fi
 
   plutil -lint "$plist" >/dev/null || die_as 6 "Info.plist is not valid"
-  item="$(find_secret "$APP")"
+  item="$(find_secret "$app")"
   if [ -n "$item" ]; then
     if [ "$SHIPPING" = yes ]; then
-      rm -rf "$APP"; fact secret yes
+      fact secret yes
       die_as 6 "this looks like a secret and would ship inside the app: ${item#"$contents/"}"
     fi
     warn "this looks like a secret: ${item#"$contents/"}. kiln will refuse to package it"
   fi
   if [ -n "$ENTITLEMENTS" ] && [ ! -f "$ENTITLEMENTS" ]; then die_as 6 "ENTITLEMENTS not found: $ENTITLEMENTS"; fi
-  sign_one "$APP" "$ENTITLEMENTS"
-  codesign --verify --deep --strict "$APP" || die_as 8 "signature check failed"
+  sign_one "$app" "$ENTITLEMENTS"
+  codesign --verify --deep --strict "$app" || die_as 8 "signature check failed"
 }
+put_bundle() { do_bundle; place "$NAME.app" "${APP%/*}"; }
 
 cmd_bundle() {
   load_conf
   [ "$KIND" = app ] || die_as 2 "KIND=$KIND has no .app bundle. Use: kiln build --release"
   CONFIG=release SHIPPING=yes; parse_build_flags "$@"
-  approve_signing; do_build; do_bundle
+  approve_signing; do_build; put_bundle
   say "Bundled $APP"; fact artifact "$APP"; signing_notes app
 }
 
@@ -755,31 +781,37 @@ cmd_identities() {
 }
 
 # ---------------------------------------------------------------- run / debug / test / watch
+build_program() { # sets PROGRAM, after an app is put together
+  do_build; PROGRAM="$BUILT"
+  if [ "$KIND" = app ]; then put_bundle; PROGRAM="$APP/Contents/MacOS/$NAME"; fi
+}
+
 cmd_run() {
   load_conf
   [ "$KIND" != lib ] || die_as 2 "a library has nothing to run. Use: kiln test"
   if [ "${1:-}" = "--release" ]; then CONFIG=release; shift; fi
   if [ "${1:-}" = "--" ]; then shift; fi
-  do_build
-  local bin="$BUILT"
-  if [ "$KIND" = app ]; then do_bundle; bin="$APP/Contents/MacOS/$NAME"; fi
-  say "Running $bin"
-  if [ -n "$FACTS" ]; then run_and_report "$bin" ${1+"$@"}; return 0; fi
-  cleanup; TMP_ROOT=""
-  exec "$bin" ${1+"$@"}
+  build_program
+  say "Running $PROGRAM"
+  if [ -n "$FACTS" ]; then run_and_report "$PROGRAM" ${1+"$@"}; return 0; fi
+  cleanup
+  exec "$PROGRAM" ${1+"$@"}
 }
 
 # Agents need an answer, not a window that stays open. An app must survive a few seconds and is
 # then closed. A command-line tool runs to its end.
 run_and_report() { # binary [args]
-  local status=0 pid seconds="${KILN_RUN_SECONDS:-5}"
+  local status=0 pid tick=0 seconds="${KILN_RUN_SECONDS:-5}"
   case "$seconds" in ''|*[!0-9]*|????*) seconds=5 ;; esac
   if [ "$KIND" = app ]; then
     NSUnbufferedIO=YES "$@" > "$OUT" 2>&1 & # unbuffered, or print() output is lost when the app is closed
     pid=$!
-    sleep "$seconds"
-    if kill -0 "$pid" 2>/dev/null; then
-      kill "$pid" 2>/dev/null || true; wait "$pid" 2>/dev/null || true
+    while [ "$tick" -lt $((10#$seconds * 5)) ] && kill -0 "$pid" 2>/dev/null; do sleep 0.2; tick=$((tick + 1)); done
+    if kill "$pid" 2>/dev/null; then
+      tick=0
+      while [ "$tick" -lt 15 ] && kill -0 "$pid" 2>/dev/null; do sleep 0.2; tick=$((tick + 1)); done
+      if kill -KILL "$pid" 2>/dev/null; then warn "the app did not quit when asked, so kiln ended it"; fi
+      wait "$pid" 2>/dev/null || true
       fact ran "stayed open for ${seconds}s, then kiln closed it"
       return 0
     fi
@@ -796,7 +828,7 @@ run_and_report() { # binary [args]
 cmd_check() {
   [ $# -eq 0 ] || die_as 2 "usage: kiln check"
   load_conf; do_build
-  if [ "$KIND" = app ]; then do_bundle; fact artifact "$APP"
+  if [ "$KIND" = app ]; then put_bundle; fact artifact "$APP"
   elif [ "$KIND" = cli ]; then fact artifact "$BUILT"; fi
   if grep -q '\.testTarget' Package.swift; then ( cmd_test ) || exit $?; fact tested yes
   else warn "Package.swift has no test target, so nothing was tested"; fi
@@ -808,11 +840,9 @@ cmd_debug() {
   load_conf
   [ "$KIND" != lib ] || die_as 2 "a library has nothing to debug"
   if [ "${1:-}" = "--" ]; then shift; fi
-  do_build
-  local bin="$BUILT"
-  if [ "$KIND" = app ]; then do_bundle; bin="$APP/Contents/MacOS/$NAME"; fi
-  cleanup; TMP_ROOT=""
-  exec xcrun lldb -- "$bin" ${1+"$@"}
+  build_program
+  cleanup
+  exec xcrun lldb -- "$PROGRAM" ${1+"$@"}
 }
 
 # The Command Line Tools include Swift Testing, but SwiftPM does not always look where it lives.
@@ -875,8 +905,8 @@ cmd_watch() {
     if [ "$action" = test ]; then ( cmd_test ) || true
     else
       # Subshell: a failed build must not end the watch.
-      if ( trap - EXIT; TMP_ROOT=""; trap cleanup EXIT; do_build; [ "$KIND" != app ] || do_bundle ); then
-        if [ "$KIND" = app ]; then "dist/$NAME.app/Contents/MacOS/$NAME" &
+      if ( trap - EXIT; TMP_ROOT="" STAGE=""; trap cleanup EXIT; do_build; [ "$KIND" != app ] || put_bundle ); then
+        if [ "$KIND" = app ]; then "$TEST_APPS/$NAME.app/Contents/MacOS/$NAME" &
         else find_bin_dir; "$BIN_DIR/$NAME" & fi
         WATCH_PID=$!
       fi
@@ -910,28 +940,28 @@ cmd_pack() {
   [ "$KIND" != lib ] || die_as 2 "libraries ship as source"
   CONFIG=release SHIPPING=yes PINNED=yes; parse_build_flags "$@"
   no_link dist; approve_signing; do_build
-  local out="dist/$NAME-$VERSION.$kind" stage payload
-  make_tmp; stage="$TMP_ROOT/stage"; mkdir -p "$stage" dist
+  local name="$NAME-$VERSION.$kind" out stage payload
+  make_tmp; stage="$TMP_ROOT/stage"; mkdir -p "$stage"
   if [ "$KIND" = app ]; then
-    do_bundle; payload="$APP"
+    do_bundle; payload="$STAGE/$NAME.app"
   else
     for payload in "$BIN_DIR"/*.bundle "$BIN_DIR"/*.framework "$BIN_DIR"/*.dylib; do
       [ ! -e "$payload" ] || die_as 6 "$(basename "$payload") would be left out: kiln packs a command-line tool as one file"
     done
-    no_link dist; payload="$stage/$NAME"; cp "$BUILT" "$payload"; sign_one "$payload"
+    open_stage dist; payload="$stage/$NAME"; cp "$BUILT" "$payload"; sign_one "$payload"
   fi
-  rm -f "$out"
+  out="$STAGE/$name"
   case "$kind" in
     zip) ditto -c -k --keepParent "$payload" "$out" || die_as 8 "zip failed" ;;
     dmg)
-      if [ "$KIND" = app ]; then ditto "$APP" "$stage/$NAME.app"; ln -s /Applications "$stage/Applications"; fi
+      if [ "$KIND" = app ]; then ditto "$payload" "$stage/$NAME.app"; ln -s /Applications "$stage/Applications"; fi
       hdiutil create -quiet -volname "$NAME" -srcfolder "$stage" -format UDZO -ov "$out" || die_as 8 "dmg failed" ;;
     pkg)
       if [ "$KIND" = app ]; then
         # Default packages "relocate": the installer would overwrite the copy in dist/ instead
         # of filling /Applications. Turn that off. Newer pkgbuild leaves the key out (it defaults to
         # true), so create-or-replace it rather than Set it.
-        ditto "$APP" "$stage/$NAME.app"
+        ditto "$payload" "$stage/$NAME.app"
         pkgbuild --quiet --analyze --root "$stage" "$TMP_ROOT/parts.plist" || die_as 8 "pkg failed"
         plutil -replace 0.BundleIsRelocatable -bool false "$TMP_ROOT/parts.plist" || die_as 8 "pkg failed"
         pkgbuild --quiet --root "$stage" --component-plist "$TMP_ROOT/parts.plist" \
@@ -941,7 +971,9 @@ cmd_pack() {
           --install-location /usr/local/bin "$out" || die_as 8 "pkg failed"
       fi ;;
   esac
-  say "Packed $out"; fact artifact "$out"
+  if [ "$KIND" = app ]; then place "$NAME.app" dist; fi
+  place "$name" dist
+  say "Packed dist/$name"; fact artifact "dist/$name"
   signing_notes "$kind"
   warn "pack does not run tests. Run check first"
 }
@@ -969,13 +1001,19 @@ cmd_graft() {
 cmd_x() {
   [ $# -gt 0 ] || die_as 2 "usage: kiln x TOOL [ARGS]   e.g. kiln x actool --version"
   local dev; dev="$(graft_dev)" || die_as 3 "no borrowed Xcode is usable. Run: kiln graft /path/to/Xcode.app"
-  cleanup; TMP_ROOT=""
+  cleanup
   unset SDKROOT
   export DEVELOPER_DIR="$dev"
   exec xcrun "$@"
 }
 
 # ---------------------------------------------------------------- setup / doctor / space / clean
+# The name could hold a line that looks like pkgutil's answer, so names with line breaks are refused.
+apple_signed() { # pkg
+  case "$1" in *[[:cntrl:]]*) return 1 ;; esac
+  pkgutil --check-signature "$1" 2>/dev/null | grep -qx ' *Status: signed Apple Software'
+}
+
 cmd_setup() {
   if find_dev; then say "Developer tools are already here: $DEV"; return 0; fi
   no_agents "a person must click through Apple's installer or type a password"
@@ -999,8 +1037,8 @@ cmd_setup() {
     *.pkg) ;;
     *) die "expected a .dmg or .pkg" ;;
   esac
-  pkgutil --check-signature "$pkg" || die "the installer is not validly signed. Not installing it"
-  confirm "Install this package? It should say it was signed by Apple." || die "stopped"
+  apple_signed "$pkg" || die "this installer is not signed by Apple itself. Not installing it"
+  confirm "Apple signed this package. Install it?" || die "stopped"
   sudo installer -pkg "$pkg" -target / || die "installer failed"
   say "Installed. Run: kiln doctor"
 }
@@ -1163,7 +1201,7 @@ selftest_fast() {
   bad_conf() {
     fresh; conf App MENU_BAR_ONLY true; reports "App check" exit=6 || return 1
     fresh; conf App RESOURCES Nope; reports "App check" exit=6 || return 1
-    fresh; echo 16.0 > App/.stub/minos; reports "App check" result=ok "note=the app needs macOS 16.0*" && shows '<string>16.0' cat App/dist/App.app/Contents/Info.plist || return 1
+    fresh; echo 16.0 > App/.stub/minos; reports "App check" result=ok "note=the app needs macOS 16.0*" && shows '<string>16.0' cat "App/$TEST_APPS/App.app/Contents/Info.plist" || return 1
     fresh; echo 9.08 > App/.stub/minos; printf '#\ta tab\nCOLOUR=red\n' >> App/kiln.conf; reports "App check" result=ok "note=kiln.conf line *" || return 1
     fresh; conf App MIN_MACOS 14; if [ -d app ]; then reports "app check" result=ok; else reports "App check" result=ok; fi
   }
@@ -1181,9 +1219,10 @@ selftest_fast() {
   step "settings cannot point outside" outside_paths
   linked_output() {
     fresh; mkdir outside/App.app; echo mine > outside/App.app/mine
-    ln -s ../outside App/dist; reports "App bundle" exit=6 && same outside/App.app/mine mine && reports "App check" exit=6 && reports "App pack zip" exit=6 || return 1
+    ln -s ../outside App/dist; reports "App bundle" exit=6 && same outside/App.app/mine mine && reports "App pack zip" exit=6 || return 1
     rm App/dist; mkdir App/dist; ln -s ../../outside/App.app App/dist/App.app; reports "App bundle" exit=6 && same outside/App.app/mine mine || return 1
-    fresh; mkdir -p App/.build; ln -s ../../outside App/.build/kiln; reports "App check" exit=6
+    fresh; mkdir -p App/.build/kiln; ln -s ../../../outside "App/$TEST_APPS"; reports "App check" exit=6 && [ -z "$(ls outside)" ] || return 1
+    rm -r App/.build/kiln; ln -s ../../outside App/.build/kiln; reports "App check" exit=6
   }
   step "linked output folders are refused" linked_output
   planted_cache() { fresh; in_dir App build; sed -i '' "2s|.*|$PWD/outside|" App/.build/kiln/bin-dir-debug; echo evil > outside/App; in_dir App build && sed -n 2p App/.build/kiln/bin-dir-debug | grep -q '/App/.build/'; }
@@ -1202,7 +1241,7 @@ selftest_fast() {
   pins() { fresh; touch App/.stub/unpinned; reports "App check" result=ok && reports "App pack zip" exit=6 "message=Package.resolved is missing*"; }
   step "pack needs pinned dependencies" pins
   real_identity() {
-    fresh; conf App SIGN_ID "Developer ID Application: Nobody"; reports "App check" result=ok && shows 'Signature=adhoc' codesign -dv App/dist/App.app || return 1
+    fresh; conf App SIGN_ID "Developer ID Application: Nobody"; reports "App check" result=ok && shows 'Signature=adhoc' codesign -dv "App/$TEST_APPS/App.app" || return 1
     reports "App bundle" exit=9 "do=Stop. Do not change SIGN_ID. Ask the user to run: kiln -C App bundle" && reports "App pack zip" exit=9 || return 1
     conf App SIGN_ID ""; reports "App check" exit=6
   }
@@ -1211,6 +1250,31 @@ selftest_fast() {
   step "nothing is left out silently" dropped_files
   stale_bundle() { fresh; mkdir App/.stub/bundle; in_dir App check; rmdir App/.stub/bundle; in_dir App bundle; [ ! -e App/dist/App.app/Contents/Resources/Extra.bundle ]; }
   step "old build output does not ship" stale_bundle
+  release_kept() { # by test builds, and by a release that fails late
+    fresh; in_dir App bundle; echo mine > App/dist/App.app/mine; reports "App check" result=ok "artifact=*/$TEST_APPS/App.app" && reports "App run" exit=7 || return 1
+    touch App/Resources/id_rsa; reports "App bundle" exit=6 && reports "App pack zip" exit=6 || return 1
+    same App/dist/App.app/mine mine && [ "$(ls -A App/dist)" = App.app ] || return 1
+    rm App/Resources/id_rsa; in_dir App bundle && [ ! -e App/dist/App.app/mine ]
+  }
+  step "a release survives tests and failures" release_kept
+  together() { fresh; local n pids=""; for n in 1 2 3 4 5 6; do in_dir App bundle & pids="$pids $!"; done; for n in $pids; do wait "$n" || return 1; done
+    codesign --verify --deep --strict App/dist/App.app && [ "$(ls -A App/dist)" = App.app ]; }
+  step "releases made at once stay whole" together
+  put_back() ( fresh; mkdir -p App/dist/A.app; cd App; STAGE=""; open_stage dist; mkdir "$STAGE/A.app"; echo mine > dist/A.app/mine
+    mv() { [ "$1" != -f ] && command mv "$@"; }; sleep() { :; }; ! ( place A.app dist ) && same dist/A.app/mine mine )
+  step "a failed swap puts the old app back" put_back
+  quick_crash() { fresh; SECONDS=0; KILN_RUN_SECONDS=30 reports "App run" exit=7 && [ "$SECONDS" -lt 15 ]; }
+  step "a crash is reported at once" quick_crash
+  stubborn() { fresh; printf '#!/bin/bash\ntrap "" TERM\necho $$ > pid\nwhile :; do sleep 0.1; done\n' > App/.stub/program
+    reports "App run" result=ok "ran=stayed open for 1s*" "note=the app did not quit*" && ! kill -0 "$(cat App/pid)" 2>/dev/null; }
+  step "an app that will not quit is ended" stubborn
+  installers() (
+    signed="signed Apple Software"; pkgutil() { printf 'Package "x":\n   Status: %s\n' "$signed"; }
+    apple_signed x.pkg && ! apple_signed $'x\n.pkg' || return 1
+    signed="signed by a developer certificate issued by Apple for distribution"; ! apple_signed x.pkg || return 1
+    signed="signed by a certificate trusted by macOS"; ! apple_signed x.pkg
+  )
+  step "setup takes only Apple's installers" installers
   fake_xcode() {
     mkdir -p Fake.app/Contents/Developer/usr/bin; cp "$tools/usr/bin/"* Fake.app/Contents/Developer/usr/bin/
     reports ". graft $PWD/Fake.app" exit=9 || return 1
@@ -1341,12 +1405,14 @@ selftest_full() {
   step "unpinned release refused"   unpinned
   step "its files and library ship" pinned
   step "printed commands are quoted" odd_xcode
+  snapshot() { cp -R Demo Snap; help_snapshot | sed -n '/^import AppKit/,/^}/p' > Snap/Tests/DemoCoreTests/SnapshotTests.swift
+    sed -i '' '/testTarget/s/\["DemoCore"\]/["DemoCore", "Demo"]/' Snap/Package.swift; rm -rf Snap/.build; reports "Snap test" result=ok && sips -g pixelWidth Snap/.build/snapshot.png; }
+  step "the snapshot example works" snapshot
   add_state
   step "SwiftUI @State compiles"    in_dir Demo build
   other_layout
   step "code in other folders"      reports "Flat check" result=ok exit=0
   step "and its tests really ran"   tests_ran Flat
-  step "agent report: pass"         reports "Tool check" result=ok exit=0 next=none
   step "agent report: app launches" reports "Demo run" result=ok exit=0
   break_test
   step "agent report: failed test"  reports "Tool check" result=fail exit=5 "next=kiln --agent -C Tool check"
@@ -1407,6 +1473,7 @@ kiln builds, tests, signs and packages Mac software (Swift packages) without Xco
 | Does it launch? (an app opens for 5 seconds) | `kiln --agent run` |
 | Run a command-line tool with arguments | `kiln --agent run -- ARG1 ARG2` |
 | Find the line that crashed | `kiln --agent help crash` |
+| See what a screen looks like, as an image | `kiln --agent help snapshot` |
 | Format code | `kiln --agent fmt` |
 | Release .app | `kiln --agent bundle` |
 | Installer or disk image (run `check` first) | `kiln --agent pack dmg` (or `pkg`, `zip`; add `--universal` for Intel too) |
@@ -1492,10 +1559,47 @@ An app that does not crash stays open until you stop it.
 EOF
 }
 
+# The selftest runs this example as it is printed.
+help_snapshot() {
+  cat <<'EOF'
+# Save a SwiftUI screen as an image
+
+The example is for an app called Demo made by `kiln new`. Use the names of your own project.
+
+1. In `Package.swift`, add the app to the test target: `dependencies: ["DemoCore", "Demo"]`
+2. Write `Tests/DemoCoreTests/SnapshotTests.swift`:
+
+import AppKit
+import DemoCore
+import SwiftUI
+import Testing
+
+@testable import Demo
+
+@MainActor @Test func snapshot() throws {
+  let size = NSSize(width: 480, height: 320)
+  let screen = ContentView(counter: Counter())
+  let view = NSHostingView(rootView: screen.frame(width: size.width, height: size.height).background(.background))
+  view.appearance = NSAppearance(named: .aqua)  // .darkAqua for dark mode
+  view.frame.size = size
+  view.layoutSubtreeIfNeeded()
+  let image = try #require(view.bitmapImageRepForCachingDisplay(in: view.bounds))
+  view.cacheDisplay(in: view.bounds, to: image)
+  let png = try #require(image.representation(using: .png, properties: [:]))
+  try png.write(to: URL(fileURLWithPath: ".build/snapshot.png"))
+}
+
+3. Run `kiln --agent test`, then open `.build/snapshot.png` and look at it.
+
+A passing test means only that the image was made. Use sample data, never real accounts or passwords.
+Menus, the window's title bar and animations are not in the image.
+EOF
+}
+
 help_topic() {
   case "$1" in
-    adopt) help_adopt ;; crash) help_crash ;; xcode) usage_xcode ;;
-    *) printf 'Help topics: adopt, crash, xcode\n' ;;
+    adopt) help_adopt ;; crash) help_crash ;; snapshot) help_snapshot ;; xcode) usage_xcode ;;
+    *) printf 'Help topics: adopt, crash, snapshot, xcode\n' ;;
   esac
 }
 agent_help() { if [ -n "$1" ]; then help_topic "$1"; else skill_body; fi; }
@@ -1773,7 +1877,7 @@ Xcode     graft XCODE.app   borrow an Xcode that lives on another drive
           x TOOL [ARGS]     run one of its tools
           --xcode COMMAND   run any kiln command with its toolchain
 
-More: kiln help adopt, kiln help crash, kiln help xcode
+More: kiln help adopt, crash, snapshot or xcode
 EOF
 }
 
