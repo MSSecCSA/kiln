@@ -50,6 +50,7 @@ Each one comes from something that happened, not from theory.
 | 100+ tests passed, but reading the code showed a message being cleared before anyone could see it. The test called the model, not the steps the screen takes | Test the same sequence of calls the screen makes |
 | A "test text" passed because it used the typed number, not the one saved in the app's data | A test must go through the saved data it claims to check |
 | A test for "switching modes loses nothing" passed while the new screen hid steps from the user. It checked the data, not what was shown | Also test that everything in the data appears on the screen |
+| An acceptance plan began by deleting the app's data and Keychain item, which could be the user's real ones | Test a copy with a different `BUNDLE_ID`. Leave files that may hold secrets out of the copy |
 | Repeated password prompts appeared only when a person opened the app | A person clicks through the app before each release |
 | Agents' "all fixed" reports were sometimes wrong, though their tests passed | Ask for the test failing first, then read the change itself |
 
@@ -83,7 +84,9 @@ Not approved. Each needs the owner's yes and room under the line limit.
 2. **One guide line on testing what the screen does,** from the table above.
 3. **Show a failed test's own message.** `issue=` gives the failed check but drops the explanation written beside it, so agents
    have to open the log.
-4. **0.4.0: apps for other people's Macs.** Timestamps, signed packages and notarization help. Needs a paid Developer ID, and a
+4. **Prepare for `hdiutil` going away.** macOS 27.2 warns that it is deprecated in favour of `diskutil image`. It still works.
+   kiln uses it in `pack dmg` and `setup FILE`. Older macOS versions may lack the replacement, so check before switching.
+5. **0.4.0: apps for other people's Macs.** Timestamps, signed packages and notarization help. Needs a paid Developer ID, and a
    decision on whether Apple's notary service fits the "no cloud" rule.
 
 ## Not tested yet
