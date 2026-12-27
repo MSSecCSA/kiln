@@ -17,7 +17,7 @@ becomes kiln work only if another app would hit it too.
 - The smallest low-effort model must be able to follow it: one fixed report, one `do=`, one `next=`.
 - `result=ok` must be true. A false `ok` is the worst bug kiln can have.
 - kiln gives a caller no power beyond what `swift`, `xcrun` and `codesign` already give.
-- At most 1,950 lines, selftest included. 0.3.0 has 1,946, so new code has to replace old code. Cut features before security checks.
+- At most 1,950 lines, selftest included. 0.3.1 has 1,942, so new code has to replace old code. Cut features before security checks.
 
 ## Changing it
 
@@ -80,13 +80,9 @@ Reopen one of these only with new evidence.
 
 Not approved. Each needs the owner's yes and room under the line limit.
 
-1. **Say how many tests ran.** Agents search the log for the count after `check`, because the report leaves it out.
-2. **One guide line on testing what the screen does,** from the table above.
-3. **Show a failed test's own message.** `issue=` gives the failed check but drops the explanation written beside it, so agents
-   have to open the log.
-4. **Prepare for `hdiutil` going away.** macOS 27.2 warns that it is deprecated in favour of `diskutil image`. It still works.
+1. **Prepare for `hdiutil` going away.** macOS 27.2 warns that it is deprecated in favour of `diskutil image`. It still works.
    kiln uses it in `pack dmg` and `setup FILE`. Older macOS versions may lack the replacement, so check before switching.
-5. **0.4.0: apps for other people's Macs.** Timestamps, signed packages and notarization help. Needs a paid Developer ID, and a
+2. **0.4.0: apps for other people's Macs.** Timestamps, signed packages and notarization help. Needs a paid Developer ID, and a
    decision on whether Apple's notary service fits the "no cloud" rule.
 
 ## Not tested yet

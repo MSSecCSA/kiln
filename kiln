@@ -5,7 +5,7 @@
 set -euo pipefail
 unset CDPATH # with it, "cd DIR" can land in another project
 
-KILN_VERSION="0.3.0"
+KILN_VERSION="0.3.1"
 CLT_DIR="/Library/Developer/CommandLineTools"
 CONF_FILE="kiln.conf"
 STATE_DIR="${KILN_HOME:-$HOME/.config/kiln}"
@@ -96,9 +96,7 @@ apple_tools() { # Developer folder
 
 graft_dev() {
   local app; app="$(graft_path)"
-  [ -n "$app" ] || return 1
-  [ -d "$app/Contents/Developer" ] || return 1
-  apple_tools "$app/Contents/Developer" || return 1
+  [ -n "$app" ] && [ -d "$app/Contents/Developer" ] && apple_tools "$app/Contents/Developer" || return 1
   printf '%s\n' "$app/Contents/Developer"
 }
 
@@ -345,11 +343,10 @@ cmd_new() {
   cd "$name"
   if [ "$kind" != lib ]; then
     mkdir -p "Sources/$name"
-    exe_product="    .executable(name: \"$name\", targets: [\"$name\"]),"
-    exe_target="    .executableTarget(name: \"$name\", dependencies: [\"$core\"]),"
+    exe_product="    .executable(name: \"$name\", targets: [\"$name\"]),"$'\n'
+    exe_target="    .executableTarget(name: \"$name\", dependencies: [\"$core\"]),"$'\n'
   fi
-  {
-    cat <<EOF
+  cat > Package.swift <<EOF
 // swift-tools-version: 6.0
 import PackageDescription
 
@@ -357,21 +354,14 @@ let package = Package(
   name: "$name",
   platforms: [.macOS(.v14)],
   products: [
-EOF
-    [ -z "$exe_product" ] || printf '%s\n' "$exe_product"
-    cat <<EOF
-    .library(name: "$core", targets: ["$core"]),
+$exe_product    .library(name: "$core", targets: ["$core"]),
   ],
   targets: [
-EOF
-    [ -z "$exe_target" ] || printf '%s\n' "$exe_target"
-    cat <<EOF
-    .target(name: "$core"),
+$exe_target    .target(name: "$core"),
     .testTarget(name: "${core}Tests", dependencies: ["$core"]),
   ]
 )
 EOF
-  } > Package.swift
 
   if [ "$kind" = app ]; then
     mkdir -p Resources
@@ -702,13 +692,8 @@ do_bundle() { # makes a finished app in STAGE, and sets APP to where it belongs
   else
     printf '%s\n' '<?xml version="1.0" encoding="UTF-8"?>' '<plist version="1.0"><dict/></plist>' > "$plist"
   fi
-  set_plist "$plist" CFBundleName -string "$NAME"
-  set_plist "$plist" CFBundleExecutable -string "$NAME"
-  set_plist "$plist" CFBundleIdentifier -string "$BUNDLE_ID"
-  set_plist "$plist" CFBundlePackageType -string APPL
-  set_plist "$plist" CFBundleInfoDictionaryVersion -string 6.0
-  set_plist "$plist" CFBundleShortVersionString -string "$VERSION"
-  set_plist "$plist" CFBundleVersion -string "$BUILD"
+  for item in "Name=$NAME" "Executable=$NAME" "Identifier=$BUNDLE_ID" PackageType=APPL InfoDictionaryVersion=6.0 \
+    "ShortVersionString=$VERSION" "Version=$BUILD"; do set_plist "$plist" "CFBundle${item%%=*}" -string "${item#*=}"; done
   set_plist "$plist" LSMinimumSystemVersion -string "$MIN_MACOS"
   set_plist "$plist" NSHighResolutionCapable -bool true
   if [ "$MENU_BAR_ONLY" = yes ]; then set_plist "$plist" LSUIElement -bool true; fi
@@ -849,7 +834,7 @@ cmd_debug() {
 # shellcheck disable=SC2120 # its arguments arrive through main
 cmd_test() {
   load_conf; need_dev; choose_sdk
-  local args fw lib plug
+  local args fw lib plug count
   # Own folder: these flags must not leak into the app, or force it to rebuild.
   args=(--scratch-path .build/kiln-test)
   if is_clt; then
@@ -869,8 +854,9 @@ cmd_test() {
   fi
   case "${1:-}" in list|--list-tests|--help) return 0 ;; esac
   # SwiftPM is also happy when no test ran, or when a test called exit(0). Guards against accidents only.
-  if is_clt; then
-    if grep -qE 'Test run with [1-9][0-9]* tests? .*passed' "$LOG"; then return 0; fi
+  count="$(sed -nE 's/.*Test run with ([1-9][0-9]* tests?) .*passed.*/\1/p' "$LOG" | tail -1)"
+  if [ -n "$count" ]; then fact ran "$count passed"
+  elif is_clt; then
     if grep -q 'Test run with 0 tests' "$LOG"; then fact tests none; die_as 5 "no tests ran"; fi
     fact tests early; die_as 5 "the test run stopped before it finished"
   fi
@@ -1190,6 +1176,13 @@ selftest_fast() {
   step "no tests is not ok" no_tests
   early_exit() { fresh; echo 'Test run started.' > App/.stub/test; reports "App check" exit=5 "do=A test ended the whole run*"; }
   step "tests that stop early are not ok" early_exit
+  counted() { fresh; printf 'Test run started.\nTest run with 26 tests in 3 suites passed after 1.0 seconds.\n' > App/.stub/test
+    reports "App check" result=ok "ran=26 tests passed" && reports "Cli test" "ran=1 test passed" && reports "Cli build" "!ran=*"; }
+  step "ok says how many tests ran" counted
+  explained() { fresh; echo 1 > App/.stub/status; printf '%s\n' 'Test run started.' 'x Test a() recorded an issue at T.swift:3:3: Expectation failed: n == 1' '↳ the total is wrong' '↳ n == 1 → false' \
+      'x Test b() recorded an issue at T.swift:9:3: Expectation failed: ok' '↳ ok → false' 'x Test c() recorded an issue at T.swift:12:3: Issue recorded' '↳ // no file' > App/.stub/test
+    reports "App check" exit=5 "issue=T.swift:3:3: Expectation failed: n == 1 // the total is wrong" "issue=T.swift:9:3: Expectation failed: ok" "issue=T.swift:12:3: Issue recorded // no file"; }
+  step "a failed test's explanation is kept" explained
   test_list() { fresh; echo 'Demo.one()' > App/.stub/test; reports "App test list" result=ok; }
   step "listing tests is fine" test_list
   universal() { fresh; reports "App build --universal" result=ok && [ -x App/.build/kiln/App ] && in_dir App bundle --universal; }
@@ -1366,7 +1359,7 @@ selftest_full() {
     local app; app="$(pwd -P)/a'\$(touch pwned)'b.app"; mkdir -p "$app/Contents"; ln -s "$DEV" "$app/Contents/Developer"
     KILN_HOME="$PWD/home" shows "sudo DEVELOPER_DIR=$(printf '%q' "$app")" in_dir . graft "$app"
   }
-  break_test() { sed -i '' 's/Hello, Mac!/Bye/' Tool/Tests/ToolCoreTests/GreetingTests.swift; }
+  break_test() { sed -i '' 's/"Hello, Mac!")/"Bye", "wrong word")/' Tool/Tests/ToolCoreTests/GreetingTests.swift; }
   break_code() { echo 'let bad: Int = "x"' > Tool/Sources/ToolCore/Bad.swift; }
   dependency() { # a package with a file and a dynamic library, used by an app through git, like a real one
     mkdir -p Dep/Sources/Dep/Res Uses/Sources/Uses; echo hello > Dep/Sources/Dep/Res/a.txt
@@ -1411,11 +1404,11 @@ selftest_full() {
   add_state
   step "SwiftUI @State compiles"    in_dir Demo build
   other_layout
-  step "code in other folders"      reports "Flat check" result=ok exit=0
+  step "code in other folders"      reports "Flat check" result=ok "ran=1 test passed"
   step "and its tests really ran"   tests_ran Flat
   step "agent report: app launches" reports "Demo run" result=ok exit=0
   break_test
-  step "agent report: failed test"  reports "Tool check" result=fail exit=5 "next=kiln --agent -C Tool check"
+  step "agent report: failed test"  reports "Tool check" result=fail exit=5 "issue=*GreetingTests.swift:6:*// wrong word" "next=kiln --agent -C Tool check"
   step "sandbox failures explained" sandbox_note
   break_code
   step "agent report: bad code"     reports "Tool check" result=fail exit=4 "issue=Sources/ToolCore/Bad.swift:1:16: *"
@@ -1494,7 +1487,7 @@ do=Fix the issue lines, then run next.
 next=kiln --agent check
 ```
 
-`message`, `ran`, `artifact` (the file that was made), `issue`, `note` and `output` appear only when there is
+`message`, `ran` (tests passed, or how the program ended), `artifact` (the file that was made), `issue`, `note` and `output` appear only when there is
 something to say. `next=none` means no next command is required. Open `log` only if there is no `issue` line.
 
 | exit | Meaning |
@@ -1517,7 +1510,8 @@ A first build or a release can take minutes. Give the shell command a 10 minute 
 
 - State: use an `@Observable` class. Code that already uses `@State` is fine if `check` passes.
 - Never use `#Preview`, `@Entry` or `@Model`. Their compiler plugins ship only with Xcode.
-- Tests: `import Testing`, `@Test`, `#expect`. Not XCTest.
+- Tests: `import Testing`, `@Test`, `#expect`. Not XCTest. Make the same calls the screen makes, in the same order.
+  A test that skips one can pass while the screen is broken.
 - Images: PNG or PDF files in `Resources/`, not `.xcassets`. App icon: `ICON=icon.png` in kiln.conf.
 - Keychain: macOS asks for the user's password again after each changed build. Read an item once per launch and keep it
   in memory. In tests and demo modes use a fake store. Never try to turn the question off.
@@ -1682,7 +1676,9 @@ list_issues() { # log
       if (!(t in seen) && n < 10) { seen[t] = 1; n++; print "issue=" substr(t, 1, 400) }
     }
     /^[^ ].*:[0-9]+:[0-9]+: (fatal )?error: / { sub(/: (fatal )?error: /, ": "); put($0); next }
-    / recorded an issue at / { t = $0; sub(/^.* recorded an issue at /, "", t); put(t); next }
+    # The line after a failed check is the message its author wrote, or else the values, which have an arrow.
+    held != "" { t = held; held = ""; if (/^↳ / && !/ → /) { sub(/^↳ (\/\/ )?/, ""); put(t " // " $0); next } put(t) }
+    / recorded an issue at / { held = $0; sub(/^.* recorded an issue at /, "", held); next }
     /^Undefined symbols/ { undefined = 1; next }
     undefined && /referenced from:/ { t = $0; sub(/^ */, "", t); sub(/, referenced from:.*/, "", t); put("undefined symbol " t); next }
     /Fatal error: / { put($0); next }
@@ -1690,7 +1686,7 @@ list_issues() { # log
       if ($0 ~ /nonzero exit code|^error: Build failed|^error: fatalError/) next
       t = $0; sub(/^error: /, "", t); other[++m] = t
     }
-    END { if (n == 0) for (i = 1; i <= m; i++) put(other[i]) }'
+    END { if (held != "") put(held); if (n == 0) for (i = 1; i <= m; i++) put(other[i]) }'
 }
 
 AGENT_CHILD="" AGENT_TIMER="" AGENT_TMP=""

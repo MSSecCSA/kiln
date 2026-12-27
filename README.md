@@ -6,7 +6,7 @@
 
 One Bash script. No dependencies. Made for AI agents, comfortable for people.
 
-![macOS](https://img.shields.io/badge/macOS-Swift_6-F05138?logo=swift&logoColor=white) ![Bash 3.2](https://img.shields.io/badge/Bash-3.2-4EAA25?logo=gnubash&logoColor=white) ![One file, 94 KB](https://img.shields.io/badge/one_file-94_KB-0A7BBB) ![No telemetry](https://img.shields.io/badge/telemetry-none-555555)
+![macOS](https://img.shields.io/badge/macOS-Swift_6-F05138?logo=swift&logoColor=white) ![Bash 3.2](https://img.shields.io/badge/Bash-3.2-4EAA25?logo=gnubash&logoColor=white) ![One file, 95 KB](https://img.shields.io/badge/one_file-95_KB-0A7BBB) ![No telemetry](https://img.shields.io/badge/telemetry-none-555555)
 
 [Quick start](#quick-start) · [For agents](#for-agents) · [Commands](#commands) · [Settings](#settings) · [Limits](#what-still-needs-xcode) · [Security](#security) · [Troubleshooting](#troubleshooting)
 
@@ -138,6 +138,7 @@ When it works:
 result=ok
 command=check
 exit=0
+ran=26 tests passed
 artifact=/work/Demo/.build/kiln/test.build/Demo.app
 log=/path/to/full.log
 do=Builds and tests pass. Not launched. Before you finish, run: kiln --agent run
@@ -166,9 +167,9 @@ Keys always come in this order:
 | `command` | always | The command that ran |
 | `exit` | always | The exit code, listed below |
 | `message` | on failure | What went wrong, in one line |
-| `ran` | after `run` | How the program ended |
+| `ran` | after `check`, `test` and `run` | How many tests passed, or how the program ended |
 | `artifact` | on success | Full path of a file or folder kiln made. Can repeat |
-| `issue` | on failure | One compile error or failed test, usually as `file:line:column: text`. Up to 10 |
+| `issue` | on failure | One compile error or failed test, usually as `file:line:column: text`. A message written in the test follows `//`. Up to 10 |
 | `note` | sometimes | A warning worth reading. Can repeat |
 | `output` | some commands | A line the program or tool printed. Up to the last 40 |
 | `log` | always | Path of the full log, or `none` |
@@ -375,6 +376,14 @@ the tables above to match. Keep it under 1,950
 lines, selftest included. Cut features before security checks.
 
 ## Changes
+
+### 0.3.1
+
+- `check` and `test` say how many tests passed, as `ran=26 tests passed`.
+- A failed test's own message is now in its `issue` line, after `//`.
+- The agent guide says to test the same calls the screen makes, in the same order.
+
+**Going back to 0.3.0:** `git checkout v0.3.0 && bash kiln install && kiln skill install`
 
 ### 0.3.0
 
