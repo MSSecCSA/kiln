@@ -17,7 +17,18 @@ becomes kiln work only if another app would hit it too.
 - The smallest low-effort model must be able to follow it: one fixed report, one `do=`, one `next=`.
 - `result=ok` must be true. A false `ok` is the worst bug kiln can have.
 - kiln gives a caller no power beyond what `swift`, `xcrun` and `codesign` already give.
-- At most 1,950 lines, selftest included. 0.3.1 has 1,942, so new code has to replace old code. Cut features before security checks.
+- The agent guide (`skill_body`) stays within 100 lines and 850 words. The selftest checks this. It is full, so trim to add.
+- At most 1,950 lines, selftest included. 0.3.1 has 1,948, so new code has to replace old code. Cut features before security checks.
+
+## Finding your way
+
+| Looking for | Where |
+|---|---|
+| A part of the script | `grep -n '^# ---' kiln` lists its sections |
+| What agents read | `skill_body`, `subagent_file`, `write_agents_md` and `help_topic` in `kiln` |
+| How a report is built | The "agents" section of `kiln` |
+| The tests | The "selftest" section of `kiln` |
+| The page people see first | `README.md`, with its banner in `assets/hero.svg` |
 
 ## Changing it
 

@@ -1,0 +1,34 @@
+<svg xmlns="http://www.w3.org/2000/svg" viewBox="0 0 1280 560" width="1280" height="560" role="img" aria-labelledby="t d">
+<title id="t">kiln: Mac apps without Xcode</title>
+<desc id="d">A terminal runs kiln --agent check. The first report fails and names the file and line. After a fix, the second report says result=ok with 26 tests passed.</desc>
+<defs>
+<linearGradient id="bg" x1="0" y1="0" x2="1" y2="1"><stop offset="0" stop-color="#1c1512"/><stop offset="1" stop-color="#0e0d10"/></linearGradient>
+<radialGradient id="glow" cx="250" cy="215" r="380" gradientUnits="userSpaceOnUse"><stop offset="0" stop-color="#ff7a2f" stop-opacity=".32"/><stop offset="1" stop-color="#ff7a2f" stop-opacity="0"/></radialGradient>
+<linearGradient id="fire" x1="0" y1="1" x2="0" y2="0"><stop offset="0" stop-color="#ffd27a"/><stop offset=".5" stop-color="#ff8a3c"/><stop offset="1" stop-color="#e2452a"/></linearGradient>
+</defs>
+<rect width="1280" height="560" rx="24" fill="url(#bg)"/><rect width="1280" height="560" rx="24" fill="url(#glow)"/>
+<g transform="translate(76 92)">
+<path d="M0 128V62a62 62 0 0 1 124 0v66z" fill="#3a2a22" stroke="#6b4a38" stroke-width="3"/>
+<path d="M26 128V68a36 36 0 0 1 72 0v60z" fill="url(#fire)"/>
+<path d="M62 124c-17 0-25-11-25-24 0-17 17-22 19-42 15 9 31 24 31 43 0 14-9 23-25 23z" fill="#fff0c9" opacity=".9"/>
+<rect x="-10" y="128" width="144" height="12" rx="4" fill="#6b4a38"/>
+</g>
+<text x="76" y="330" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="92" font-weight="700" letter-spacing="-3" fill="#fff4ea">kiln</text>
+<text x="78" y="384" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="30" font-weight="600" fill="#ffb27a">Mac apps without Xcode.</text>
+<text x="78" y="426" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="21" fill="#c9b8ad">One small script for you and your agents:</text>
+<text x="78" y="456" font-family="-apple-system,BlinkMacSystemFont,'Segoe UI',Helvetica,Arial,sans-serif" font-size="21" fill="#c9b8ad">build, test, run, sign, package.</text>
+<rect x="560" y="60" width="660" height="440" rx="14" fill="#141217" stroke="#3a3238" stroke-width="1.5"/>
+<path d="M560 98h660" stroke="#2b262c" stroke-width="1.5"/>
+<circle cx="584" cy="79" r="6" fill="#ff5f57"/><circle cx="604" cy="79" r="6" fill="#febc2e"/><circle cx="624" cy="79" r="6" fill="#28c840"/>
+<text x="586" y="134" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="18" xml:space="preserve"><tspan fill="#968d98">$ </tspan><tspan fill="#f1eaf0">kiln --agent check</tspan></text>
+<text x="586" y="164" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="18" xml:space="preserve"><tspan fill="#968d98">result=</tspan><tspan fill="#ff8f83">fail</tspan></text>
+<text x="586" y="194" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="18" xml:space="preserve"><tspan fill="#968d98">issue=</tspan><tspan fill="#f1eaf0">Sources/Demo/App.swift:20:7: no exact matches…</tspan></text>
+<text x="586" y="224" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="18" xml:space="preserve"><tspan fill="#ffb27a">do=</tspan><tspan fill="#ffb27a">Fix the issue lines, then run next.</tspan></text>
+<text x="586" y="254" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="18" xml:space="preserve"><tspan fill="#ffb27a">next=</tspan><tspan fill="#ffb27a">kiln --agent check</tspan></text>
+<text x="586" y="298" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="18" xml:space="preserve"><tspan fill="#968d98"># the agent fixes line 20</tspan></text>
+<text x="586" y="342" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="18" xml:space="preserve"><tspan fill="#968d98">$ </tspan><tspan fill="#f1eaf0">kiln --agent check</tspan></text>
+<text x="586" y="372" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="18" xml:space="preserve"><tspan fill="#968d98">result=</tspan><tspan fill="#7ee2a0">ok</tspan></text>
+<text x="586" y="402" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="18" xml:space="preserve"><tspan fill="#968d98">ran=</tspan><tspan fill="#7ee2a0">26 tests passed</tspan></text>
+<text x="586" y="432" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="18" xml:space="preserve"><tspan fill="#ffb27a">do=</tspan><tspan fill="#ffb27a">Builds and tests pass. …</tspan></text>
+<text x="586" y="462" font-family="ui-monospace,SFMono-Regular,Menlo,Consolas,monospace" font-size="18" xml:space="preserve"><tspan fill="#ffb27a">next=</tspan><tspan fill="#ffb27a">none</tspan></text>
+</svg>
