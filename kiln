@@ -5,7 +5,7 @@
 set -euo pipefail
 unset CDPATH # with it, "cd DIR" can land in another project
 
-KILN_VERSION="0.3.1"
+KILN_VERSION="0.3.2"
 CLT_DIR="/Library/Developer/CommandLineTools"
 CONF_FILE="kiln.conf"
 STATE_DIR="${KILN_HOME:-$HOME/.config/kiln}"
@@ -1066,13 +1066,12 @@ EOF
 }
 
 cmd_space() {
-  local p
-  printf 'Developer files on this Mac. This only looks, it deletes nothing.\n'
+  local p; printf 'Developer files of 1 MB or more on this Mac. This only looks, it deletes nothing.\n'
   for p in "$CLT_DIR" /Applications/Xcode*.app "$HOME/Library/Developer/Xcode/DerivedData" \
     "$HOME/Library/Developer/Xcode/Archives" "$HOME/Library/Developer/Xcode/iOS DeviceSupport" \
-    "$HOME/Library/Developer/CoreSimulator" /Library/Developer/CoreSimulator \
+    "$HOME/Library/Developer/CoreSimulator" /Library/Developer/CoreSimulator /System/Library/AssetsV2/*SimulatorRuntime \
     "$HOME/Library/Caches/org.swift.swiftpm" "$PWD/.build"; do
-    if [ -e "$p" ]; then du -sh "$p" 2>/dev/null || true; fi
+    if [ -e "$p" ]; then du -sh "$p" 2>/dev/null | sed '/^ *[0-9.]*[BK]/d' || true; fi
   done
 }
 
@@ -1312,6 +1311,8 @@ selftest_fast() {
   step "other people's skill files are kept" skill_kept
   cd_path() { fresh; mkdir -p outside/Cli/dist; cp Cli/kiln.conf outside/Cli/; CDPATH="$PWD/outside" /bin/bash "$SELF" -C Cli clean; [ -d outside/Cli/dist ]; }
   step "CDPATH cannot redirect -C" cd_path
+  old_sims() { mkdir -p sims/iOSSimulatorRuntime sims/watchOSSimulatorRuntime; mkfile 2m sims/iOSSimulatorRuntime/a; sed "s|/System/Library/AssetsV2|$PWD/sims|" "$SELF" > k; shows sims/iOSSim /bin/bash k space && ! /bin/bash k space | grep watchOSSim; }
+  step "space finds simulators Xcode left behind" old_sims
   private_logs() { fresh; reports "Cli check" result=ok > r; local f; f="$(sed -n 's/^log=//p' r)"; [ "$(stat -f %Lp "$f")" = 600 ] && [ "$(stat -f %Lp "$(dirname "$f")")" = 700 ]; }
   step "logs are private" private_logs
   old_project() { # exactly what kiln 0.1.0 wrote, including a Resources folder that git dropped

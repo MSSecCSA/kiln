@@ -8,7 +8,7 @@
 
 One Bash script. No dependencies. Made for AI agents, comfortable for people.
 
-![Version 0.3.1](https://img.shields.io/badge/version-0.3.1-E8590C) ![macOS](https://img.shields.io/badge/macOS-Swift_6-F05138?logo=swift&logoColor=white) ![Bash 3.2](https://img.shields.io/badge/Bash-3.2-4EAA25?logo=gnubash&logoColor=white) ![One file, 96 KB](https://img.shields.io/badge/one_file-96_KB-0A7BBB) ![No telemetry](https://img.shields.io/badge/telemetry-none-555555)
+![Version 0.3.2](https://img.shields.io/badge/version-0.3.2-E8590C) ![macOS](https://img.shields.io/badge/macOS-Swift_6-F05138?logo=swift&logoColor=white) ![Bash 3.2](https://img.shields.io/badge/Bash-3.2-4EAA25?logo=gnubash&logoColor=white) ![One file, 96 KB](https://img.shields.io/badge/one_file-96_KB-0A7BBB) ![No telemetry](https://img.shields.io/badge/telemetry-none-555555)
 
 [Quick start](#quick-start) · [For agents](#for-agents) · [Commands](#commands) · [Settings](#settings) · [Limits](#what-still-needs-xcode) · [Security](#security) · [Troubleshooting](#troubleshooting) · [Changes](#changes)
 
@@ -318,7 +318,8 @@ kiln x actool --version
 kiln --xcode build
 ```
 
-Xcode's tools still write caches to your home folder. `kiln space` shows them.
+Xcode's tools still write caches to your home folder. `kiln space` shows them. If you removed Xcode, it may have left
+[tens of GB of simulators](#xcode-is-gone-but-the-disk-is-still-full) behind.
 
 ## Troubleshooting
 
@@ -348,6 +349,23 @@ item once per launch and keep it in memory.
 ### `Bundle.module` finds nothing
 
 Toolchains older than Swift 6.4 may not look inside an `.app`. If kiln warns about it, load the file with `Bundle.main`.
+
+### Xcode is gone but the disk is still full
+
+Removing Xcode leaves its iPhone and Watch simulators behind. On one Mac that was about 40 GB. `kiln space` shows them.
+
+To remove them, a person can run this in a terminal. Skip it if you still use simulators: Xcode would have to download them again.
+
+```sh
+SIM=/Library/Developer/PrivateFrameworks/CoreSimulator.framework/Versions/A/Resources/bin/simctl
+$SIM runtime list          # look first
+$SIM runtime delete all    # the simulator systems
+$SIM delete all            # your simulated devices, with any apps and data in them
+sudo rm -rf /Library/Developer/CoreSimulator/Caches/dyld    # the cache
+```
+
+`simctl` is Apple's own tool and works without Xcode. If it reports an error, stop there. Never delete the
+`/System/Library/AssetsV2` folders by hand.
 
 ### Something else
 
@@ -404,6 +422,13 @@ The report keys and exit codes are a contract with agents. If you change one, up
 the tables above to match. The script may have at most 1,950 lines, selftest included. Cut features before security checks.
 
 ## Changes
+
+### 0.3.2
+
+- `kiln space` also finds the simulator systems that Xcode leaves behind, and skips anything under 1 MB.
+- New: [how to remove them](#xcode-is-gone-but-the-disk-is-still-full).
+
+**Going back to 0.3.1:** `git checkout v0.3.1 && bash kiln install && kiln skill install`
 
 ### 0.3.1
 

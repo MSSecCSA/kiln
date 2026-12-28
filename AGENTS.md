@@ -18,7 +18,7 @@ becomes kiln work only if another app would hit it too.
 - `result=ok` must be true. A false `ok` is the worst bug kiln can have.
 - kiln gives a caller no power beyond what `swift`, `xcrun` and `codesign` already give.
 - The agent guide (`skill_body`) stays within 100 lines and 850 words. The selftest checks this. It is full, so trim to add.
-- At most 1,950 lines, selftest included. 0.3.1 has 1,948, so new code has to replace old code. Cut features before security checks.
+- At most 1,950 lines, selftest included. 0.3.2 has 1,949, so new code has to replace old code. Cut features before security checks.
 
 ## Finding your way
 
@@ -72,6 +72,7 @@ Each one comes from something that happened, not from theory.
 | Every changed build asked for the Keychain password again | Read each item once per launch. Use a fake store in tests |
 | Plain `swift test` fails on `@State` with the macOS 27 SDK | Use `kiln test`, which looks for an SDK that works |
 | Copying an Xcode project without its language settings can cause many false concurrency errors | Copy `SWIFT_VERSION` and actor isolation before touching the source |
+| `kiln space` missed 27 GB of simulators in a protected system folder, on a disk that was 99% full | After removing Xcode, look in `/System/Library/AssetsV2` too. Only `simctl` can delete there |
 | Test builds replaced release apps in `dist/` | Only `bundle` and `pack` write there |
 
 ## Decided against
